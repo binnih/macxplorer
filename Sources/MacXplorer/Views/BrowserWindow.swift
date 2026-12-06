@@ -430,7 +430,7 @@ struct MainMenu: View {
             Divider()
             SettingsLink { Text("Preferences…") }
             Button("Keyboard Shortcuts") { model.showShortcuts = true }
-            Button("About Macmap") { NSApp.orderFrontStandardAboutPanel(nil) }
+            Button("About MacXplorer") { NSApp.orderFrontStandardAboutPanel(nil) }
         } label: {
             Image(systemName: "line.3.horizontal")
         }

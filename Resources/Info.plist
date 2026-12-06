@@ -5,17 +5,17 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>Macmap</string>
+    <string>MacXplorer</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>local.macmap.Macmap</string>
+    <string>local.macxplorer.MacXplorer</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Macmap</string>
+    <string>MacXplorer</string>
     <key>CFBundleDisplayName</key>
-    <string>Macmap</string>
+    <string>MacXplorer</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

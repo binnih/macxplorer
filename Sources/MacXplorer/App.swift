@@ -8,7 +8,7 @@ struct WindowSeed: Codable, Hashable {
 }
 
 @main
-struct MacmapApp: App {
+struct MacXplorerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
@@ -19,7 +19,7 @@ struct MacmapApp: App {
         }
         .defaultSize(width: 1100, height: 700)
         .windowToolbarStyle(.unified)
-        .commands { MacmapCommands() }
+        .commands { MacXplorerCommands() }
 
         Settings { PreferencesView() }
     }
@@ -91,7 +91,7 @@ enum TextEditing {
 
 // MARK: - Menu bar
 
-struct MacmapCommands: Commands {
+struct MacXplorerCommands: Commands {
     @FocusedValue(\.windowModel) private var window: WindowModel?
 
     private var tab: TabModel? { window?.activeTab }

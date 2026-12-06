@@ -5,7 +5,7 @@ import Quartz
 import QuickLookThumbnailing
 
 extension Notification.Name {
-    static let macmapLibraryChanged = Notification.Name("MacmapLibraryChanged")
+    static let macxplorerLibraryChanged = Notification.Name("MacXplorerLibraryChanged")
 }
 
 // MARK: - Preferences, starred files and bookmarks
@@ -33,6 +33,7 @@ final class Library {
 
     private init() {
         let d = UserDefaults.standard
+        Self.importOldSettings(d)
         d.register(defaults: [
             "foldersFirst": true, "showThumbnails": true, "countFolderItems": true,
             "gridZoom": 1, "listZoom": 0, "viewMode": "grid",
@@ -51,9 +52,22 @@ final class Library {
         listZoom = d.integer(forKey: "listZoom")
     }
 
+    /// One-time import of stars, bookmarks and preferences saved when the app was called Macmap.
+    private static func importOldSettings(_ d: UserDefaults) {
+        let flag = "importedMacmapSettings"
+        guard !d.bool(forKey: flag) else { return }
+        d.set(true, forKey: flag)
+        guard let old = d.persistentDomain(forName: "local.macmap.Macmap") else { return }
+        let keys = ["starred", "bookmarks", "showHidden", "foldersFirst", "showThumbnails", "countFolderItems",
+                    "showDeletePermanently", "showMakeLink", "viewMode", "gridZoom", "listZoom"]
+        for key in keys where d.object(forKey: key) == nil {
+            if let value = old[key] { d.set(value, forKey: key) }
+        }
+    }
+
     private func save(_ value: Any, _ key: String) { UserDefaults.standard.set(value, forKey: key) }
     private func changed(reload: Bool = false) {
-        NotificationCenter.default.post(name: .macmapLibraryChanged, object: nil, userInfo: ["reload": reload])
+        NotificationCenter.default.post(name: .macxplorerLibraryChanged, object: nil, userInfo: ["reload": reload])
     }
 
     func isStarred(_ url: URL) -> Bool { starred.contains(url.path) }

@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "Macmap",
+    name: "MacXplorer",
     platforms: [.macOS(.v15)],
     targets: [
         .executableTarget(
-            name: "Macmap",
-            path: "Sources/Macmap",
+            name: "MacXplorer",
+            path: "Sources/MacXplorer",
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

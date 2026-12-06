@@ -63,10 +63,10 @@ final class WindowModel {
         runDemoCopyIfRequested()
     }
 
-    /// Testing aid: MACMAP_DEMO_COPY="<dest>|<source>|<source>…" starts a copy at launch so the progress UI can be checked.
+    /// Testing aid: MACXPLORER_DEMO_COPY="<dest>|<source>|<source>…" starts a copy at launch so the progress UI can be checked.
     private static var demoCopyDone = false
     private func runDemoCopyIfRequested() {
-        guard !Self.demoCopyDone, let spec = ProcessInfo.processInfo.environment["MACMAP_DEMO_COPY"] else { return }
+        guard !Self.demoCopyDone, let spec = ProcessInfo.processInfo.environment["MACXPLORER_DEMO_COPY"] else { return }
         Self.demoCopyDone = true
         let parts = spec.split(separator: "|").map { URL(fileURLWithPath: String($0)) }
         guard parts.count >= 2 else { return }

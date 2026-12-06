@@ -58,7 +58,7 @@ final class TabModel: Identifiable {
     func start() {
         guard !started else { return }
         started = true
-        observer = NotificationCenter.default.addObserver(forName: .macmapLibraryChanged, object: nil, queue: .main) { [weak self] note in
+        observer = NotificationCenter.default.addObserver(forName: .macxplorerLibraryChanged, object: nil, queue: .main) { [weak self] note in
             let reload = (note.userInfo?["reload"] as? Bool) ?? false
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -258,7 +258,7 @@ final class TabModel: Identifiable {
         let ns = e as NSError
         if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoPermissionError {
             if loc.isTrash {
-                return "macOS protects the Trash. Give Macmap Full Disk Access in System Settings › Privacy & Security to browse it here."
+                return "macOS protects the Trash. Give MacXplorer Full Disk Access in System Settings › Privacy & Security to browse it here."
             }
             return "You don’t have permission to view the contents of “\(loc.title)”."
         }
@@ -656,7 +656,7 @@ final class TabModel: Identifiable {
         }
         do {
             if caseOnly {
-                let tmp = url.deletingLastPathComponent().appendingPathComponent(".macmap-rename-\(UUID().uuidString)")
+                let tmp = url.deletingLastPathComponent().appendingPathComponent(".macxplorer-rename-\(UUID().uuidString)")
                 try FileManager.default.moveItem(at: url, to: tmp)
                 try FileManager.default.moveItem(at: tmp, to: dest)
             } else {

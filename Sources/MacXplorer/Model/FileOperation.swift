@@ -74,8 +74,8 @@ enum TransferEngine {
     private enum Outcome { case done, cancelled, failed(String) }
 
     private static let chunk = 1 << 20   // 1 MB: small enough that pause/stop react quickly on slow networks
-    /// Testing aid: MACMAP_THROTTLE=<bytes per second> simulates a slow network share.
-    private static let throttle: Double = Double(ProcessInfo.processInfo.environment["MACMAP_THROTTLE"] ?? "") ?? 0
+    /// Testing aid: MACXPLORER_THROTTLE=<bytes per second> simulates a slow network share.
+    private static let throttle: Double = Double(ProcessInfo.processInfo.environment["MACXPLORER_THROTTLE"] ?? "") ?? 0
 
     static func run(sources: [URL], dest: URL, move: Bool,
                     control: OperationControl, counter: ProgressCounter) -> TransferResult {

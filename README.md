@@ -1,6 +1,6 @@
-# macxplorer
+# MacXplorer
 
-A better file explorer for Mac. The app is called **Macmap**: a fast, keyboard-friendly file manager for macOS, inspired by GNOME Files and written in SwiftUI.
+**MacXplorer** is a better file explorer for Mac: a fast, keyboard-friendly file manager for macOS, inspired by GNOME Files and written in SwiftUI.
 
 ## Features
 
@@ -10,7 +10,7 @@ A better file explorer for Mac. The app is called **Macmap**: a fast, keyboard-f
 - **Path bar**: click any part of the path, or type a location directly (⌘L).
 - **Search**: just start typing, and filter by kind (folders, documents, pictures, music, videos, archives).
 - **File operations**: cut, copy, paste, rename, make links, move to trash or delete permanently, with undo and redo.
-- **Transfer progress**: copies and moves can be paused and cancelled, and Macmap asks before quitting while one is running.
+- **Transfer progress**: copies and moves can be paused and cancelled, and MacXplorer asks before quitting while one is running.
 - **Compress and extract** archives.
 - **Star files** and **bookmark folders**.
 - **Open With** any app, **Open in Terminal**, **Show in Finder** and **Copy Location**.
@@ -23,9 +23,9 @@ Press **⌘?** in the app to see every keyboard shortcut.
 
 ## Install
 
-1. Download `Macmap-<version>.dmg` from the [Releases](https://github.com/binnih/macxplorer/releases) page and open it.
-2. Drag **Macmap** onto **Applications**.
-3. The first time, right-click Macmap in Applications, choose **Open**, then confirm. The app isn't signed with an Apple Developer ID yet, so macOS asks once.
+1. Download `MacXplorer-<version>.dmg` from the [Releases](https://github.com/binnih/macxplorer/releases) page and open it.
+2. Drag **MacXplorer** onto **Applications**.
+3. The first time, right-click MacXplorer in Applications, choose **Open**, then confirm. The app isn't signed with an Apple Developer ID yet, so macOS asks once.
 
 **Requirements:** macOS 15 or later on an Apple Silicon Mac.
 
@@ -39,12 +39,12 @@ cd macxplorer
 ./build.sh
 ```
 
-This creates `build/Macmap.app`. Options:
+This creates `build/MacXplorer.app`. Options:
 
-| Option      | What it does                                              |
-|-------------|-----------------------------------------------------------|
-| `--install` | Copies the app to `~/Applications`                         |
-| `--dmg`     | Also makes `build/Macmap-<version>.dmg` for distribution    |
+| Option      | What it does                                         |
+|-------------|------------------------------------------------------|
+| `--install` | Copies the app to `~/Applications`                    |
+| `--dmg`     | Also makes `build/MacXplorer-<version>.dmg` to share |
 
 `build.sh` uses the macOS 26 SDK from the Command Line Tools by default. To use another SDK, set `SDKROOT`, for example `SDKROOT=$(xcrun --show-sdk-path) ./build.sh`.
 
@@ -54,7 +54,7 @@ This creates `build/Macmap.app`. Options:
 Package.swift          Swift package definition
 build.sh               Builds the .app (and optionally the .dmg)
 Resources/Info.plist   App bundle info (name, version, bundle ID)
-Sources/Macmap/
+Sources/MacXplorer/
   App.swift            App entry point, menus and commands
   Model/               Files, tabs, windows, file operations, services
   Views/               Browser window, sidebar, list/grid, dialogs
