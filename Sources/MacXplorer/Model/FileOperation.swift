@@ -74,8 +74,12 @@ enum TransferEngine {
     private enum Outcome { case done, cancelled, failed(String) }
 
     private static let chunk = 1 << 20   // 1 MB: small enough that pause/stop react quickly on slow networks
-    /// Testing aid: MACXPLORER_THROTTLE=<bytes per second> simulates a slow network share.
+    /// Testing aid (debug builds only): MACXPLORER_THROTTLE=<bytes per second> simulates a slow network share.
+    #if DEBUG
     private static let throttle: Double = Double(ProcessInfo.processInfo.environment["MACXPLORER_THROTTLE"] ?? "") ?? 0
+    #else
+    private static let throttle: Double = 0
+    #endif
 
     static func run(sources: [URL], dest: URL, move: Bool,
                     control: OperationControl, counter: ProgressCounter) -> TransferResult {
@@ -192,7 +196,8 @@ enum TransferEngine {
             do {
                 switch entry.kind {
                 case .dir:
-                    try fm.createDirectory(at: d, withIntermediateDirectories: true)
+                    // Owner-only until the source's permissions are applied at the end.
+                    try fm.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 case .link(let dest):
                     try fm.createSymbolicLink(atPath: d.path, withDestinationPath: dest)
                     counter.update { $0.files += 1 }
@@ -210,7 +215,7 @@ enum TransferEngine {
             if case .dir = entry.kind {
                 let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
                 let d = entry.rel.isEmpty ? item.target : item.target.appendingPathComponent(entry.rel)
-                _ = copyfile(s.path, d.path, nil, copyfile_flags_t(COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_ACL))
+                applyMetadata(from: s, to: d)
             }
         }
         return .done
@@ -225,7 +230,8 @@ enum TransferEngine {
         let inFD = Darwin.open(s.path, O_RDONLY)
         guard inFD >= 0 else { throw posixError() }
         defer { Darwin.close(inFD) }
-        let outFD = Darwin.open(d.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        // Owner-only while copying, so other users can't read a private file mid-copy.
+        let outFD = Darwin.open(d.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard outFD >= 0 else { throw posixError() }
         var finished = false
         defer {
@@ -255,9 +261,16 @@ enum TransferEngine {
             if throttle > 0 { usleep(useconds_t(Double(n) / throttle * 1_000_000)) }
         }
         finished = true
-        // Permissions, dates, extended attributes (best effort: some network shares refuse xattrs).
-        _ = copyfile(s.path, d.path, nil, copyfile_flags_t(COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_ACL))
+        applyMetadata(from: s, to: d)
         return true
+    }
+
+    /// Copies permissions, dates, extended attributes and ACLs. Some network shares refuse part of that;
+    /// then at least the permission bits are applied, and if even that fails the copy stays owner-only.
+    private static func applyMetadata(from s: URL, to d: URL) {
+        if copyfile(s.path, d.path, nil, copyfile_flags_t(COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_ACL)) == 0 { return }
+        var st = stat()
+        if stat(s.path, &st) == 0 { _ = chmod(d.path, st.st_mode & 0o7777) }
     }
 }
 

@@ -63,15 +63,18 @@ final class WindowModel {
         runDemoCopyIfRequested()
     }
 
-    /// Testing aid: MACXPLORER_DEMO_COPY="<dest>|<source>|<source>…" starts a copy at launch so the progress UI can be checked.
+    /// Testing aid (debug builds only): MACXPLORER_DEMO_COPY="<dest>|<source>|<source>…" starts a copy at launch
+    /// so the progress UI can be checked.
     private static var demoCopyDone = false
     private func runDemoCopyIfRequested() {
+        #if DEBUG
         guard !Self.demoCopyDone, let spec = ProcessInfo.processInfo.environment["MACXPLORER_DEMO_COPY"] else { return }
         Self.demoCopyDone = true
         let parts = spec.split(separator: "|").map { URL(fileURLWithPath: String($0)) }
         guard parts.count >= 2 else { return }
         activeTab.go(to: .folder(parts[0]))
         activeTab.transfer(Array(parts.dropFirst()), to: parts[0], move: false)
+        #endif
     }
 
     func attach(_ w: NSWindow) {

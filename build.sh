@@ -13,7 +13,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/MacXplorer "$APP/Contents/MacOS/MacXplorer"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
-codesign --force --sign - "$APP" >/dev/null
+# Hardened runtime stops other programs injecting code into the app (and borrowing its Full Disk Access).
+codesign --force --options runtime --entitlements Resources/MacXplorer.entitlements --sign - "$APP" >/dev/null
 
 echo "Built $APP"
 for arg in "$@"; do

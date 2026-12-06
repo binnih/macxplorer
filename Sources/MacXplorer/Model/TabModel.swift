@@ -738,7 +738,8 @@ final class TabModel: Identifiable {
             if urls.count == 1 {
                 r = Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", first.path, dest.path])
             } else {
-                r = Shell.run("/usr/bin/zip", ["-r", "-y", "-q", dest.path] + urls.map(\.lastPathComponent), cwd: dir)
+                // "./" keeps names that start with "-" (e.g. a file called "-m") from being read as zip options.
+                r = Shell.run("/usr/bin/zip", ["-r", "-y", "-q", dest.path] + urls.map { "./" + $0.lastPathComponent }, cwd: dir)
             }
             await MainActor.run {
                 Operations.shared.running -= 1

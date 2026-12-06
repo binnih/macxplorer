@@ -30,6 +30,8 @@
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>MacXplorer asks Finder to empty the Trash when it can’t do it directly.</string>
     <key>NSHumanReadableCopyright</key>
     <string>A GNOME Files–style file manager for macOS.</string>
 </dict>
