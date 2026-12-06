@@ -1,0 +1,489 @@
+import Foundation
+import AppKit
+import Darwin
+import Observation
+
+// MARK: - Thread-safe controls shared with the worker
+
+/// Pause / resume / cancel flags. The worker calls `checkpoint()` between chunks.
+final class OperationControl: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var paused = false
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        cond.lock(); defer { cond.unlock() }
+        return cancelled
+    }
+
+    func pause() { cond.lock(); paused = true; cond.unlock() }
+
+    func resume() {
+        cond.lock(); paused = false; cond.broadcast(); cond.unlock()
+    }
+
+    func cancel() {
+        cond.lock(); cancelled = true; paused = false; cond.broadcast(); cond.unlock()
+    }
+
+    /// Blocks while paused. Returns false once the operation has been cancelled.
+    func checkpoint() -> Bool {
+        cond.lock()
+        while paused && !cancelled { cond.wait() }
+        let ok = !cancelled
+        cond.unlock()
+        return ok
+    }
+}
+
+/// Progress counters written by the worker and sampled by the UI a few times a second.
+final class ProgressCounter: @unchecked Sendable {
+    struct Snapshot {
+        var bytes: Int64 = 0
+        var files = 0
+        var totalBytes: Int64 = 0
+        var totalFiles = 0
+        var current = ""
+        var preparing = true
+    }
+
+    private let lock = NSLock()
+    private var s = Snapshot()
+
+    func update(_ f: (inout Snapshot) -> Void) {
+        lock.lock(); f(&s); lock.unlock()
+    }
+
+    var snapshot: Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        return s
+    }
+}
+
+// MARK: - Copy engine (runs off the main thread)
+
+struct TransferResult: Sendable {
+    var pairs: [(URL, URL)] = []
+    var errors: [String] = []
+}
+
+enum TransferEngine {
+    private enum Kind { case dir, file(Int64), link(String) }
+    private struct Entry { let rel: String; let kind: Kind }
+    private struct Item { let src: URL; let target: URL; let rename: Bool; let entries: [Entry] }
+    private enum Outcome { case done, cancelled, failed(String) }
+
+    private static let chunk = 1 << 20   // 1 MB: small enough that pause/stop react quickly on slow networks
+    /// Testing aid: MACMAP_THROTTLE=<bytes per second> simulates a slow network share.
+    private static let throttle: Double = Double(ProcessInfo.processInfo.environment["MACMAP_THROTTLE"] ?? "") ?? 0
+
+    static func run(sources: [URL], dest: URL, move: Bool,
+                    control: OperationControl, counter: ProgressCounter) -> TransferResult {
+        let fm = FileManager.default
+        var result = TransferResult()
+        var items: [Item] = []
+
+        // 1. Plan: resolve target names and walk folders so we know the total size up front.
+        for src in sources {
+            guard control.checkpoint() else { return result }
+            if src.path == dest.path { continue }
+            if move && src.deletingLastPathComponent().path == dest.path { continue }
+            if FileNaming.isAncestor(src.path, of: dest.path) {
+                result.errors.append("You cannot \(move ? "move" : "copy") “\(src.lastPathComponent)” into itself.")
+                continue
+            }
+            let isLink = (try? src.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink ?? false
+            var isDir: ObjCBool = false
+            guard isLink || fm.fileExists(atPath: src.path, isDirectory: &isDir) else {
+                result.errors.append("“\(src.lastPathComponent)” no longer exists.")
+                continue
+            }
+            let target = FileNaming.unique(dest.appendingPathComponent(src.lastPathComponent),
+                                           isDirectory: isDir.boolValue && !isLink, copy: !move)
+            counter.update { $0.current = src.lastPathComponent }
+
+            if move && Loader.sameVolume(src, dest) {
+                items.append(Item(src: src, target: target, rename: true, entries: []))
+                counter.update { $0.totalFiles += 1 }
+                continue
+            }
+            guard let entries = enumerate(src, isDir: isDir.boolValue, isLink: isLink, control: control, counter: counter) else {
+                return result
+            }
+            items.append(Item(src: src, target: target, rename: false, entries: entries))
+        }
+        counter.update { $0.preparing = false }
+
+        // 2. Execute, one top-level item at a time.
+        for item in items {
+            guard control.checkpoint() else { break }
+            counter.update { $0.current = item.src.lastPathComponent }
+            if item.rename {
+                do {
+                    try fm.moveItem(at: item.src, to: item.target)
+                    result.pairs.append((item.src, item.target))
+                    counter.update { $0.files += 1 }
+                } catch {
+                    result.errors.append("\(item.src.lastPathComponent): \(error.localizedDescription)")
+                }
+                continue
+            }
+            switch copyTree(item, control: control, counter: counter) {
+            case .done:
+                if move {
+                    do { try fm.removeItem(at: item.src) }
+                    catch { result.errors.append("Copied “\(item.src.lastPathComponent)” but couldn’t remove the original: \(error.localizedDescription)") }
+                }
+                result.pairs.append((item.src, item.target))
+            case .cancelled:
+                // The half-copied item is removed; items that finished stay.
+                try? fm.removeItem(at: item.target)
+                return result
+            case .failed(let msg):
+                try? fm.removeItem(at: item.target)
+                result.errors.append(msg)
+            }
+        }
+        return result
+    }
+
+    private static func enumerate(_ src: URL, isDir: Bool, isLink: Bool,
+                                  control: OperationControl, counter: ProgressCounter) -> [Entry]? {
+        let fm = FileManager.default
+        if isLink {
+            let dest = (try? fm.destinationOfSymbolicLink(atPath: src.path)) ?? ""
+            counter.update { $0.totalFiles += 1 }
+            return [Entry(rel: "", kind: .link(dest))]
+        }
+        if !isDir {
+            let size = Int64((try? src.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            counter.update { $0.totalFiles += 1; $0.totalBytes += size }
+            return [Entry(rel: "", kind: .file(size))]
+        }
+        var out = [Entry(rel: "", kind: .dir)]
+        guard let e = fm.enumerator(atPath: src.path) else { return out }
+        while let rel = e.nextObject() as? String {
+            guard control.checkpoint() else { return nil }
+            let attrs = e.fileAttributes
+            switch attrs?[.type] as? FileAttributeType {
+            case .typeDirectory?:
+                out.append(Entry(rel: rel, kind: .dir))
+            case .typeSymbolicLink?:
+                let dest = (try? fm.destinationOfSymbolicLink(atPath: src.appendingPathComponent(rel).path)) ?? ""
+                out.append(Entry(rel: rel, kind: .link(dest)))
+                counter.update { $0.totalFiles += 1 }
+            case .typeRegular?:
+                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                out.append(Entry(rel: rel, kind: .file(size)))
+                counter.update { $0.totalFiles += 1; $0.totalBytes += size }
+            default:
+                continue   // sockets, devices, etc.
+            }
+        }
+        return out
+    }
+
+    private static func copyTree(_ item: Item, control: OperationControl, counter: ProgressCounter) -> Outcome {
+        let fm = FileManager.default
+        for entry in item.entries {
+            guard control.checkpoint() else { return .cancelled }
+            let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
+            let d = entry.rel.isEmpty ? item.target : item.target.appendingPathComponent(entry.rel)
+            do {
+                switch entry.kind {
+                case .dir:
+                    try fm.createDirectory(at: d, withIntermediateDirectories: true)
+                case .link(let dest):
+                    try fm.createSymbolicLink(atPath: d.path, withDestinationPath: dest)
+                    counter.update { $0.files += 1 }
+                case .file:
+                    counter.update { $0.current = s.lastPathComponent }
+                    guard try copyFile(s, d, control: control, counter: counter) else { return .cancelled }
+                    counter.update { $0.files += 1 }
+                }
+            } catch {
+                return .failed("\(s.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        // Folder permissions and dates last, so writing their contents doesn't bump them.
+        for entry in item.entries.reversed() {
+            if case .dir = entry.kind {
+                let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
+                let d = entry.rel.isEmpty ? item.target : item.target.appendingPathComponent(entry.rel)
+                _ = copyfile(s.path, d.path, nil, copyfile_flags_t(COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_ACL))
+            }
+        }
+        return .done
+    }
+
+    private static func posixError() -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+
+    /// Copies file data in chunks, checking for pause/stop between chunks. Returns false if cancelled.
+    private static func copyFile(_ s: URL, _ d: URL, control: OperationControl, counter: ProgressCounter) throws -> Bool {
+        let inFD = Darwin.open(s.path, O_RDONLY)
+        guard inFD >= 0 else { throw posixError() }
+        defer { Darwin.close(inFD) }
+        let outFD = Darwin.open(d.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        guard outFD >= 0 else { throw posixError() }
+        var finished = false
+        defer {
+            Darwin.close(outFD)
+            if !finished { Darwin.unlink(d.path) }
+        }
+        let buf = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 16)
+        defer { buf.deallocate() }
+        while true {
+            guard control.checkpoint() else { return false }
+            let n = Darwin.read(inFD, buf, chunk)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw posixError()
+            }
+            if n == 0 { break }
+            var off = 0
+            while off < n {
+                let w = Darwin.write(outFD, buf + off, n - off)
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    throw posixError()
+                }
+                off += w
+            }
+            counter.update { $0.bytes += Int64(n) }
+            if throttle > 0 { usleep(useconds_t(Double(n) / throttle * 1_000_000)) }
+        }
+        finished = true
+        // Permissions, dates, extended attributes (best effort: some network shares refuse xattrs).
+        _ = copyfile(s.path, d.path, nil, copyfile_flags_t(COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_ACL))
+        return true
+    }
+}
+
+// MARK: - One copy/move job, as the UI sees it
+
+@MainActor @Observable
+final class FileOperation: Identifiable {
+    enum Phase { case preparing, running, paused, finished, cancelled, failed }
+
+    let id = UUID()
+    let move: Bool
+    let sources: [URL]
+    let destination: URL
+
+    private(set) var phase: Phase = .preparing
+    private(set) var totalBytes: Int64 = 0
+    private(set) var doneBytes: Int64 = 0
+    private(set) var totalFiles = 0
+    private(set) var doneFiles = 0
+    private(set) var currentName = ""
+    private(set) var bytesPerSecond: Double = 0
+    private(set) var errors: [String] = []
+    private(set) var startDate = Date()
+    private(set) var endDate: Date?
+    @ObservationIgnored private(set) var completed: [(URL, URL)] = []
+
+    @ObservationIgnored let control = OperationControl()
+    @ObservationIgnored let counter = ProgressCounter()
+    @ObservationIgnored var onFinish: (@MainActor (FileOperation) -> Void)?
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var lastBytes: Int64 = 0
+    @ObservationIgnored private var lastTick = Date()
+
+    init(sources: [URL], destination: URL, move: Bool) {
+        self.sources = sources
+        self.destination = destination
+        self.move = move
+    }
+
+    var isActive: Bool { phase == .preparing || phase == .running || phase == .paused }
+    var isPaused: Bool { phase == .paused }
+
+    var fraction: Double {
+        if phase == .finished { return 1 }
+        guard totalBytes > 0 else { return totalFiles > 0 ? Double(doneFiles) / Double(totalFiles) : 0 }
+        return min(1, Double(doneBytes) / Double(totalBytes))
+    }
+
+    private var verb: (active: String, done: String) { move ? ("Moving", "Moved") : ("Copying", "Copied") }
+
+    private var what: String {
+        sources.count == 1 ? "“\(sources[0].lastPathComponent)”" : "\(sources.count) items"
+    }
+
+    private var whereTo: String { "“\(FileManager.default.displayName(atPath: destination.path))”" }
+
+    var title: String {
+        switch phase {
+        case .preparing, .running, .paused: return "\(verb.active) \(what) to \(whereTo)"
+        case .finished: return "\(verb.done) \(what) to \(whereTo)"
+        case .cancelled: return "\(move ? "Move" : "Copy") to \(whereTo) stopped"
+        case .failed: return "\(move ? "Move" : "Copy") to \(whereTo) failed"
+        }
+    }
+
+    var detail: String {
+        let done = Fmt.bytes(doneBytes), total = Fmt.bytes(totalBytes)
+        switch phase {
+        case .preparing:
+            return "Preparing… \(totalFiles) file\(totalFiles == 1 ? "" : "s"), \(total)"
+        case .running:
+            var parts = ["\(done) of \(total)"]
+            if bytesPerSecond > 1 {
+                parts.append("\(Fmt.bytes(Int64(bytesPerSecond)))/s")
+                let remaining = Double(max(totalBytes - doneBytes, 0)) / bytesPerSecond
+                parts.append(Self.eta(remaining))
+            } else {
+                parts.append("estimating time…")
+            }
+            return parts.joined(separator: " — ")
+        case .paused:
+            return "Paused — \(done) of \(total), file \(min(doneFiles + 1, totalFiles)) of \(totalFiles)"
+        case .finished:
+            let secs = (endDate ?? Date()).timeIntervalSince(startDate)
+            let tail = errors.isEmpty ? "" : " — \(errors.count) problem\(errors.count == 1 ? "" : "s")"
+            return "\(doneFiles) file\(doneFiles == 1 ? "" : "s"), \(Fmt.bytes(max(doneBytes, totalBytes))) in \(Self.duration(secs))\(tail)"
+        case .cancelled:
+            return "Stopped after \(completed.count) of \(sources.count) item\(sources.count == 1 ? "" : "s") — the unfinished item was removed"
+        case .failed:
+            return errors.first ?? "Unknown error"
+        }
+    }
+
+    private static func duration(_ secs: Double) -> String {
+        let f = DateComponentsFormatter()
+        f.allowedUnits = secs >= 3600 ? [.hour, .minute] : (secs >= 60 ? [.minute, .second] : [.second])
+        f.unitsStyle = .abbreviated
+        return f.string(from: max(secs, 1)) ?? ""
+    }
+
+    private static func eta(_ secs: Double) -> String {
+        if secs < 5 { return "a few seconds left" }
+        let f = DateComponentsFormatter()
+        f.allowedUnits = [.hour, .minute, .second]
+        f.unitsStyle = .full
+        f.maximumUnitCount = 1
+        return "about \(f.string(from: secs) ?? "") left"
+    }
+
+    // MARK: Control
+
+    func start() {
+        Operations.shared.add(self)
+        startDate = Date()
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        let sources = self.sources, dest = destination, move = self.move
+        let control = self.control, counter = self.counter
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result = TransferEngine.run(sources: sources, dest: dest, move: move, control: control, counter: counter)
+            await MainActor.run { self?.finish(result) }
+        }
+    }
+
+    func pause() {
+        guard phase == .running || phase == .preparing else { return }
+        control.pause()
+        phase = .paused
+        bytesPerSecond = 0
+    }
+
+    func resume() {
+        guard phase == .paused else { return }
+        control.resume()
+        phase = counter.snapshot.preparing ? .preparing : .running
+        lastTick = Date()
+        lastBytes = doneBytes
+    }
+
+    func togglePause() { isPaused ? resume() : pause() }
+
+    func cancel() { control.cancel() }
+
+    private func tick() {
+        let s = counter.snapshot
+        let now = Date()
+        let dt = now.timeIntervalSince(lastTick)
+        if phase != .paused {
+            phase = s.preparing ? .preparing : .running
+            if !s.preparing && dt > 0 {
+                let inst = Double(s.bytes - lastBytes) / dt
+                bytesPerSecond = bytesPerSecond == 0 ? inst : bytesPerSecond * 0.75 + inst * 0.25
+            }
+        }
+        lastTick = now
+        lastBytes = s.bytes
+        doneBytes = s.bytes
+        doneFiles = s.files
+        totalBytes = s.totalBytes
+        totalFiles = s.totalFiles
+        currentName = s.current
+    }
+
+    private func finish(_ result: TransferResult) {
+        tick()
+        timer?.invalidate()
+        timer = nil
+        endDate = Date()
+        completed = result.pairs
+        errors = result.errors
+        if control.isCancelled { phase = .cancelled }
+        else if result.pairs.isEmpty && !result.errors.isEmpty { phase = .failed }
+        else { phase = .finished }
+        onFinish?(self)
+        Operations.shared.finished(self)
+    }
+}
+
+// MARK: - All operations (drives the toolbar progress ring and popover)
+
+@MainActor @Observable
+final class Operations {
+    static let shared = Operations()
+
+    /// Other background work without its own progress (compress, extract, delete).
+    var running = 0
+    private(set) var transfers: [FileOperation] = []
+
+    var active: [FileOperation] { transfers.filter(\.isActive) }
+    var hasActiveTransfers: Bool { transfers.contains(where: \.isActive) }
+    var anyPaused: Bool { !active.isEmpty && active.allSatisfy(\.isPaused) }
+    var hasFinished: Bool { transfers.contains { !$0.isActive } }
+
+    var overallFraction: Double {
+        let list = active
+        guard !list.isEmpty else { return 1 }
+        let total = list.reduce(Int64(0)) { $0 + $1.totalBytes }
+        guard total > 0 else { return list.reduce(0) { $0 + $1.fraction } / Double(list.count) }
+        return min(1, Double(list.reduce(Int64(0)) { $0 + $1.doneBytes }) / Double(total))
+    }
+
+    func add(_ op: FileOperation) {
+        transfers.append(op)
+        updateDockBadge()
+    }
+
+    func finished(_ op: FileOperation) {
+        updateDockBadge()
+        // Successful jobs tidy themselves away; stopped or failed ones stay until cleared.
+        guard op.phase == .finished && op.errors.isEmpty else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            self?.transfers.removeAll { $0.id == op.id }
+        }
+    }
+
+    func clearFinished() { transfers.removeAll { !$0.isActive } }
+    func cancelAll() { active.forEach { $0.cancel() } }
+    func pauseAll() { active.forEach { $0.pause() } }
+    func resumeAll() { active.forEach { $0.resume() } }
+
+    func updateDockBadge() {
+        let n = active.count
+        NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
+    }
+}

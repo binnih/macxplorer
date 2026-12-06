@@ -1,0 +1,324 @@
+import SwiftUI
+import AppKit
+
+// MARK: - Icon
+
+struct IconView: View {
+    let item: FileItem
+    let size: CGFloat
+    var thumbnails = false
+    @State private var thumb: NSImage?
+
+    var body: some View {
+        Image(nsImage: thumb ?? IconCache.shared.icon(for: item.url))
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: .fit)
+            .shadow(color: thumb != nil ? .black.opacity(0.2) : .clear, radius: 1.5, y: 0.5)
+            .frame(width: size, height: size)
+            .task(id: "\(item.url.path)|\(Int(size))|\(item.modified?.timeIntervalSince1970 ?? 0)|\(thumbnails)") {
+                guard thumbnails, item.wantsThumbnail, size >= 32 else { thumb = nil; return }
+                thumb = await IconCache.shared.thumbnail(for: item, size: size)
+            }
+    }
+}
+
+struct FolderDrop: ViewModifier {
+    let item: FileItem
+    let tab: TabModel
+    @Binding var targeted: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if item.isDirectory {
+            content.onDrop(of: [.fileURL], isTargeted: $targeted) { tab.handleDrop($0, into: item.url) }
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Grid view
+
+struct GridContent: View {
+    let tab: TabModel
+    @State private var band: CGRect?
+    @State private var bandBase: Set<URL> = []
+    @State private var bandActive = false
+    @State private var bandIgnored = false
+
+    private let hs: CGFloat = 6
+    private let vs: CGFloat = 10
+    private let pad: CGFloat = 12
+
+    var body: some View {
+        let icon = Library.shared.gridIconSize
+        let cw = max(icon + 40, 96)
+        let ch = icon + 48
+        GeometryReader { geo in
+            let cols = max(1, Int((geo.size.width - pad * 2 + hs) / (cw + hs)))
+            let gw = CGFloat(cols) * cw + CGFloat(cols - 1) * hs
+            let x0 = (geo.size.width - gw) / 2
+            let items = tab.displayedItems
+            ScrollViewReader { proxy in
+                ScrollView {
+                    ZStack(alignment: .topLeading) {
+                        LazyVGrid(columns: Array(repeating: GridItem(.fixed(cw), spacing: hs), count: cols), spacing: vs) {
+                            ForEach(items) { item in
+                                GridCell(item: item, tab: tab, iconSize: icon, width: cw, height: ch,
+                                         selected: tab.selection.contains(item.url))
+                                    .id(item.url)
+                            }
+                        }
+                        .frame(width: gw)
+                        .padding(.vertical, pad)
+                        .frame(maxWidth: .infinity, alignment: .top)
+
+                        if let band {
+                            Rectangle()
+                                .fill(Color.accentColor.opacity(0.15))
+                                .overlay(Rectangle().stroke(Color.accentColor.opacity(0.8), lineWidth: 1))
+                                .frame(width: band.width, height: band.height)
+                                .offset(x: band.minX, y: band.minY)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(minHeight: geo.size.height, alignment: .top)
+                    .contentShape(Rectangle())
+                    .coordinateSpace(name: "grid")
+                    .onTapGesture { tab.clearSelectionFromBackground() }
+                    .gesture(
+                        DragGesture(minimumDistance: 4, coordinateSpace: .named("grid"))
+                            .onChanged { v in
+                                rubberBand(v, items: items, cols: cols, x0: x0, cw: cw, ch: ch)
+                            }
+                            .onEnded { _ in
+                                band = nil
+                                bandActive = false
+                                bandIgnored = false
+                            }
+                    )
+                    .contextMenu { BackgroundMenu(tab: tab) }
+                }
+                .onChange(of: cols, initial: true) { _, c in tab.gridColumns = c }
+                .onChange(of: tab.cursor) { _, c in
+                    if let c { proxy.scrollTo(c) }
+                }
+            }
+        }
+    }
+
+    private func cellFrame(_ i: Int, cols: Int, x0: CGFloat, cw: CGFloat, ch: CGFloat) -> CGRect {
+        let col = i % cols, row = i / cols
+        return CGRect(x: x0 + CGFloat(col) * (cw + hs), y: pad + CGFloat(row) * (ch + vs), width: cw, height: ch)
+    }
+
+    private func rubberBand(_ v: DragGesture.Value, items: [FileItem], cols: Int, x0: CGFloat, cw: CGFloat, ch: CGFloat) {
+        if bandIgnored { return }
+        if !bandActive {
+            let start = v.startLocation
+            let row = Int((start.y - pad) / (ch + vs))
+            let col = Int((start.x - x0) / (cw + hs))
+            let idx = row * cols + col
+            if start.x >= x0, start.y >= pad, col < cols, items.indices.contains(idx),
+               cellFrame(idx, cols: cols, x0: x0, cw: cw, ch: ch).contains(start) {
+                bandIgnored = true   // drag began on an item: that's a file drag, not a rubber band
+                return
+            }
+            bandActive = true
+            let mods = NSEvent.modifierFlags
+            bandBase = mods.contains(.command) || mods.contains(.shift) ? tab.selection : []
+            tab.window?.clearFirstResponder()
+        }
+        let r = CGRect(x: min(v.startLocation.x, v.location.x), y: min(v.startLocation.y, v.location.y),
+                       width: abs(v.location.x - v.startLocation.x), height: abs(v.location.y - v.startLocation.y))
+        band = r
+        var sel = bandBase
+        let firstRow = max(0, Int((r.minY - pad) / (ch + vs)))
+        let lastRow = max(0, Int((r.maxY - pad) / (ch + vs)))
+        if firstRow <= lastRow {
+            for row in firstRow...lastRow {
+                for col in 0..<cols {
+                    let i = row * cols + col
+                    guard items.indices.contains(i) else { break }
+                    if cellFrame(i, cols: cols, x0: x0, cw: cw, ch: ch).intersects(r) { sel.insert(items[i].url) }
+                }
+            }
+        }
+        if sel != tab.selection { tab.selection = sel }
+    }
+}
+
+struct GridCell: View {
+    let item: FileItem
+    let tab: TabModel
+    let iconSize: CGFloat
+    let width: CGFloat
+    let height: CGFloat
+    let selected: Bool
+    @State private var dropTarget = false
+
+    var body: some View {
+        let lib = Library.shared
+        let cut = FileClipboard.shared.isCut(item.url)
+        VStack(spacing: 4) {
+            IconView(item: item, size: iconSize, thumbnails: lib.showThumbnails)
+                .overlay(alignment: .topTrailing) {
+                    if lib.isStarred(item.url) {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: max(10, iconSize / 6)))
+                            .foregroundStyle(.yellow)
+                            .shadow(color: .black.opacity(0.35), radius: 1)
+                    }
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if item.isSymlink {
+                        Image(systemName: "arrow.turn.up.right")
+                            .font(.system(size: max(8, iconSize / 7), weight: .bold))
+                            .padding(2)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 3))
+                    }
+                }
+                .padding(5)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected || dropTarget ? Color.primary.opacity(0.12) : .clear))
+            Text(item.name)
+                .font(.system(size: 12))
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(selected ? Color.accentColor : .clear))
+            Spacer(minLength: 0)
+        }
+        .frame(width: width, height: height, alignment: .top)
+        .opacity(cut ? 0.45 : 1)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { tab.open([item]) }
+        .simultaneousGesture(TapGesture().onEnded { tab.click(item, modifiers: NSEvent.modifierFlags) })
+        .onDrag { NSItemProvider(object: item.url as NSURL) }
+        .modifier(FolderDrop(item: item, tab: tab, targeted: $dropTarget))
+        .contextMenu { ItemMenu(items: tab.targets(for: item), tab: tab) }
+        .help(item.name)
+    }
+}
+
+// MARK: - List view
+
+struct ListContent: View {
+    @Bindable var tab: TabModel
+
+    var body: some View {
+        let iconSize = Library.shared.listIconSize
+        Table(of: FileItem.self, selection: $tab.selection, sortOrder: sortOrder) {
+            TableColumn("Name", value: \FileItem.name) { item in
+                NameCell(item: item, tab: tab, iconSize: iconSize)
+            }
+            .width(min: 180, ideal: 340)
+            TableColumn("Size", value: \FileItem.sortSize) { item in
+                Text(item.sizeDescription).foregroundStyle(.secondary).monospacedDigit()
+            }
+            .width(min: 60, ideal: 90, max: 160)
+            TableColumn("Type", value: \FileItem.kind) { item in
+                Text(item.kind).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .width(min: 80, ideal: 150)
+            TableColumn("Modified", value: \FileItem.sortDate) { item in
+                Text(Fmt.date(item.modified)).foregroundStyle(.secondary).monospacedDigit()
+            }
+            .width(min: 80, ideal: 130)
+            TableColumn("") { item in
+                StarToggle(url: item.url)
+            }
+            .width(26)
+        } rows: {
+            ForEach(tab.displayedItems) { item in
+                TableRow(item)
+                    .itemProvider { NSItemProvider(object: item.url as NSURL) }
+            }
+        }
+        .contextMenu(forSelectionType: URL.self) { urls in
+            if urls.isEmpty {
+                BackgroundMenu(tab: tab)
+            } else {
+                ItemMenu(items: tab.items(for: urls), tab: tab)
+            }
+        } primaryAction: { urls in
+            tab.open(tab.items(for: urls))
+        }
+    }
+
+    private var sortOrder: Binding<[KeyPathComparator<FileItem>]> {
+        Binding(get: {
+            let order: SortOrder = tab.sortAscending ? .forward : .reverse
+            switch tab.sortKey {
+            case .name: return [KeyPathComparator(\FileItem.name, order: order)]
+            case .size: return [KeyPathComparator(\FileItem.sortSize, order: order)]
+            case .type: return [KeyPathComparator(\FileItem.kind, order: order)]
+            case .modified: return [KeyPathComparator(\FileItem.sortDate, order: order)]
+            }
+        }, set: { new in
+            guard let c = new.first else { return }
+            let key: SortKey
+            if c.keyPath == \FileItem.sortSize { key = .size }
+            else if c.keyPath == \FileItem.kind { key = .type }
+            else if c.keyPath == \FileItem.sortDate { key = .modified }
+            else { key = .name }
+            if tab.sortKey != key { tab.sortKey = key }
+            let asc = c.order == .forward
+            if tab.sortAscending != asc { tab.sortAscending = asc }
+        })
+    }
+}
+
+struct NameCell: View {
+    let item: FileItem
+    let tab: TabModel
+    let iconSize: CGFloat
+    @State private var dropTarget = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            IconView(item: item, size: iconSize, thumbnails: Library.shared.showThumbnails && iconSize >= 32)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(item.name).lineLimit(1).truncationMode(.middle)
+                if tab.showsLocationColumn {
+                    Text(item.parentDisplay)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                }
+            }
+            if item.isSymlink {
+                Image(systemName: "arrow.turn.up.right").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .opacity(FileClipboard.shared.isCut(item.url) ? 0.45 : 1)
+        .padding(.vertical, 1)
+        .background {
+            if dropTarget { RoundedRectangle(cornerRadius: 4).fill(Color.accentColor.opacity(0.25)) }
+        }
+        .modifier(FolderDrop(item: item, tab: tab, targeted: $dropTarget))
+    }
+}
+
+struct StarToggle: View {
+    let url: URL
+    @State private var hovering = false
+
+    var body: some View {
+        let starred = Library.shared.isStarred(url)
+        Button { Library.shared.toggleStar([url]) } label: {
+            Image(systemName: starred ? "star.fill" : "star")
+                .foregroundStyle(starred ? AnyShapeStyle(.yellow) : AnyShapeStyle(.tertiary))
+                .opacity(starred || hovering ? 1 : 0.35)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(starred ? "Unstar" : "Star")
+    }
+}

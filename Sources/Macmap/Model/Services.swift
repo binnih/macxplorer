@@ -1,0 +1,277 @@
+import Foundation
+import AppKit
+import Observation
+import Quartz
+import QuickLookThumbnailing
+
+extension Notification.Name {
+    static let macmapLibraryChanged = Notification.Name("MacmapLibraryChanged")
+}
+
+// MARK: - Preferences, starred files and bookmarks
+
+@MainActor @Observable
+final class Library {
+    static let shared = Library()
+
+    var starred: Set<String> { didSet { save(Array(starred), "starred"); changed(reload: true) } }
+    var bookmarks: [String] { didSet { save(bookmarks, "bookmarks") } }
+    var showHidden: Bool { didSet { save(showHidden, "showHidden"); changed() } }
+    var foldersFirst: Bool { didSet { save(foldersFirst, "foldersFirst"); changed() } }
+    var showThumbnails: Bool { didSet { save(showThumbnails, "showThumbnails") } }
+    var countFolderItems: Bool { didSet { save(countFolderItems, "countFolderItems"); changed(reload: true) } }
+    var showDeletePermanently: Bool { didSet { save(showDeletePermanently, "showDeletePermanently") } }
+    var showMakeLink: Bool { didSet { save(showMakeLink, "showMakeLink") } }
+    var defaultViewMode: ViewMode { didSet { save(defaultViewMode.rawValue, "viewMode") } }
+    var gridZoom: Int { didSet { save(gridZoom, "gridZoom") } }
+    var listZoom: Int { didSet { save(listZoom, "listZoom") } }
+
+    static let gridSizes: [CGFloat] = [48, 64, 96, 128, 192]
+    static let listSizes: [CGFloat] = [16, 24, 32]
+    var gridIconSize: CGFloat { Self.gridSizes[min(max(gridZoom, 0), Self.gridSizes.count - 1)] }
+    var listIconSize: CGFloat { Self.listSizes[min(max(listZoom, 0), Self.listSizes.count - 1)] }
+
+    private init() {
+        let d = UserDefaults.standard
+        d.register(defaults: [
+            "foldersFirst": true, "showThumbnails": true, "countFolderItems": true,
+            "gridZoom": 1, "listZoom": 0, "viewMode": "grid",
+            "showDeletePermanently": true, "showMakeLink": false, "showHidden": false,
+        ])
+        starred = Set(d.stringArray(forKey: "starred") ?? [])
+        bookmarks = d.stringArray(forKey: "bookmarks") ?? []
+        showHidden = d.bool(forKey: "showHidden")
+        foldersFirst = d.bool(forKey: "foldersFirst")
+        showThumbnails = d.bool(forKey: "showThumbnails")
+        countFolderItems = d.bool(forKey: "countFolderItems")
+        showDeletePermanently = d.bool(forKey: "showDeletePermanently")
+        showMakeLink = d.bool(forKey: "showMakeLink")
+        defaultViewMode = ViewMode(rawValue: d.string(forKey: "viewMode") ?? "grid") ?? .grid
+        gridZoom = d.integer(forKey: "gridZoom")
+        listZoom = d.integer(forKey: "listZoom")
+    }
+
+    private func save(_ value: Any, _ key: String) { UserDefaults.standard.set(value, forKey: key) }
+    private func changed(reload: Bool = false) {
+        NotificationCenter.default.post(name: .macmapLibraryChanged, object: nil, userInfo: ["reload": reload])
+    }
+
+    func isStarred(_ url: URL) -> Bool { starred.contains(url.path) }
+
+    func toggleStar(_ urls: [URL]) {
+        let paths = urls.map(\.path)
+        if paths.allSatisfy(starred.contains) { starred.subtract(paths) } else { starred.formUnion(paths) }
+    }
+
+    func isBookmarked(_ url: URL) -> Bool { bookmarks.contains(url.path) }
+
+    func toggleBookmark(_ url: URL) {
+        if let i = bookmarks.firstIndex(of: url.path) { bookmarks.remove(at: i) } else { bookmarks.append(url.path) }
+    }
+
+    /// Keep starred/bookmarked paths valid after a rename or move.
+    func itemMoved(from: URL, to: URL) {
+        if starred.contains(from.path) { starred.remove(from.path); starred.insert(to.path) }
+        if let i = bookmarks.firstIndex(of: from.path) { bookmarks[i] = to.path }
+    }
+}
+
+// MARK: - Mounted volumes
+
+@MainActor @Observable
+final class Volumes {
+    static let shared = Volumes()
+
+    struct Volume: Identifiable, Hashable {
+        let url: URL
+        let name: String
+        let isRoot: Bool
+        let ejectable: Bool
+        let total: Int64
+        let available: Int64
+        var id: String { url.path }
+    }
+
+    private(set) var list: [Volume] = []
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        refresh()
+        let nc = NSWorkspace.shared.notificationCenter
+        for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
+            observers.append(nc.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            })
+        }
+    }
+
+    func refresh() {
+        let keys: [URLResourceKey] = [
+            .volumeNameKey, .volumeLocalizedNameKey, .volumeIsEjectableKey, .volumeIsRemovableKey,
+            .volumeIsInternalKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey, .volumeIsBrowsableKey,
+        ]
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+        list = urls.compactMap { u in
+            guard let v = try? u.resourceValues(forKeys: Set(keys)), v.volumeIsBrowsable ?? true else { return nil }
+            let isRoot = u.path == "/"
+            let avail = max(v.volumeAvailableCapacityForImportantUsage ?? 0, Int64(v.volumeAvailableCapacity ?? 0))
+            let ejectable = !isRoot && ((v.volumeIsEjectable ?? false) || (v.volumeIsRemovable ?? false) || !(v.volumeIsInternal ?? true))
+            return Volume(url: u, name: v.volumeLocalizedName ?? v.volumeName ?? u.lastPathComponent,
+                          isRoot: isRoot, ejectable: ejectable,
+                          total: Int64(v.volumeTotalCapacity ?? 0), available: avail)
+        }
+    }
+
+    func eject(_ v: Volume) {
+        let url = v.url
+        Task.detached {
+            do { try NSWorkspace.shared.unmountAndEjectDevice(at: url) }
+            catch {
+                let message = error.localizedDescription
+                await MainActor.run {
+                    let a = NSAlert()
+                    a.messageText = "Unable to eject “\(v.name)”"
+                    a.informativeText = message
+                    a.runModal()
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Clipboard (shared with Finder via the general pasteboard)
+
+@MainActor @Observable
+final class FileClipboard {
+    static let shared = FileClipboard()
+    private(set) var cutPaths: Set<String> = []
+    @ObservationIgnored private var changeCount = -1
+
+    func set(_ urls: [URL], cut: Bool) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects(urls as [NSURL])
+        changeCount = pb.changeCount
+        cutPaths = cut ? Set(urls.map(\.path)) : []
+    }
+
+    func read() -> (urls: [URL], cut: Bool) {
+        let pb = NSPasteboard.general
+        let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        let ours = pb.changeCount == changeCount
+        if !ours { cutPaths = [] }
+        return (urls, ours && !cutPaths.isEmpty)
+    }
+
+    var hasFiles: Bool {
+        NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+    }
+
+    func clearCut() { cutPaths = [] }
+    func isCut(_ url: URL) -> Bool { !cutPaths.isEmpty && cutPaths.contains(url.path) }
+
+    func copyText(_ s: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(s, forType: .string)
+        changeCount = pb.changeCount
+        cutPaths = []
+    }
+}
+
+
+// MARK: - Icons & thumbnails
+
+@MainActor
+final class IconCache {
+    static let shared = IconCache()
+    private let icons = NSCache<NSString, NSImage>()
+    private let thumbs = NSCache<NSString, NSImage>()
+
+    init() {
+        icons.countLimit = 2000
+        thumbs.countLimit = 600
+    }
+
+    func icon(for url: URL) -> NSImage {
+        let key = url.path as NSString
+        if let i = icons.object(forKey: key) { return i }
+        let i = NSWorkspace.shared.icon(forFile: url.path)
+        icons.setObject(i, forKey: key)
+        return i
+    }
+
+    func thumbnail(for item: FileItem, size: CGFloat) async -> NSImage? {
+        let key = "\(item.url.path)#\(Int(size))#\(item.modified?.timeIntervalSince1970 ?? 0)" as NSString
+        if let t = thumbs.object(forKey: key) { return t }
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let req = QLThumbnailGenerator.Request(fileAt: item.url, size: CGSize(width: size, height: size),
+                                               scale: scale, representationTypes: .thumbnail)
+        guard let rep = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: req) else { return nil }
+        let img = rep.nsImage
+        thumbs.setObject(img, forKey: key)
+        return img
+    }
+}
+
+// MARK: - Quick Look (space bar, like GNOME's Sushi previewer)
+
+@MainActor
+final class QuickLook: NSObject, QLPreviewPanelDataSource {
+    static let shared = QuickLook()
+    private var urls: [URL] = []
+
+    func toggle(_ urls: [URL]) {
+        guard let panel = QLPreviewPanel.shared() else { return }
+        if panel.isVisible { panel.orderOut(nil); return }
+        guard !urls.isEmpty else { return }
+        self.urls = urls
+        panel.dataSource = self
+        panel.reloadData()
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        MainActor.assumeIsolated { urls.count }
+    }
+
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        MainActor.assumeIsolated { urls[index] as NSURL }
+    }
+}
+
+// MARK: - Misc actions
+
+@MainActor
+enum Actions {
+    static func openInTerminal(_ folder: URL) {
+        guard let term = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { return }
+        NSWorkspace.shared.open([folder], withApplicationAt: term, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    static func open(_ urls: [URL], with app: URL) {
+        NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    static func chooseApp(for urls: [URL]) {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.prompt = "Open"
+        panel.message = "Choose an application to open the selected item"
+        if panel.runModal() == .OK, let app = panel.url { open(urls, with: app) }
+    }
+
+    static func revealInFinder(_ urls: [URL]) {
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    static func openApps(for url: URL) -> [URL] {
+        var seen = Set<String>()
+        return NSWorkspace.shared.urlsForApplications(toOpen: url).filter { app in
+            let name = FileManager.default.displayName(atPath: app.path)
+            return seen.insert(name).inserted
+        }.prefix(25).map { $0 }
+    }
+}

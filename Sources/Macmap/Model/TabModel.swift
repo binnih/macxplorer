@@ -1,0 +1,791 @@
+import Foundation
+import AppKit
+import Observation
+
+/// One browser tab: a location, its history, its contents and the selection.
+@MainActor @Observable
+final class TabModel: Identifiable {
+    let id = UUID()
+
+    private(set) var location: Location
+    private(set) var backStack: [Location] = []
+    private(set) var forwardStack: [Location] = []
+    /// GNOME-style path bar memory: deeper folders stay visible after going up.
+    private(set) var pathTrail: URL?
+
+    private(set) var items: [FileItem] = []
+    private(set) var displayedItems: [FileItem] = []
+    private(set) var isLoading = false
+    private(set) var errorMessage: String?
+
+    var selection: Set<URL> = []
+    var anchor: URL?
+    var cursor: URL?
+
+    var viewMode: ViewMode
+    var sortKey: SortKey = .name { didSet { rebuild() } }
+    var sortAscending = true { didSet { rebuild() } }
+
+    var searchActive = false
+    var searchText = "" { didSet { if oldValue != searchText { runSearch() } } }
+    var searchKind: SearchKind = .any { didSet { rebuild() } }
+    var fullTextSearch = false { didSet { runSearch() } }
+    private(set) var searchResults: [FileItem] = []
+    private(set) var isSearching = false
+
+    var editingLocation = false
+    var locationText = ""
+
+    @ObservationIgnored var gridColumns = 1
+    @ObservationIgnored weak var window: WindowModel?
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var watcher: DispatchSourceFileSystemObject?
+    @ObservationIgnored private var reloadWork: DispatchWorkItem?
+    @ObservationIgnored private var pendingSelection: Set<String>?
+    @ObservationIgnored private var observer: NSObjectProtocol?
+    @ObservationIgnored private var started = false
+
+    init(location: Location, window: WindowModel?) {
+        self.location = location
+        self.window = window
+        self.viewMode = Library.shared.defaultViewMode
+        self.pathTrail = location.folderURL
+    }
+
+    // MARK: Lifecycle
+
+    func start() {
+        guard !started else { return }
+        started = true
+        observer = NotificationCenter.default.addObserver(forName: .macmapLibraryChanged, object: nil, queue: .main) { [weak self] note in
+            let reload = (note.userInfo?["reload"] as? Bool) ?? false
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if reload && (self.location == .starred || Library.shared.countFolderItems) { self.reload() } else { self.rebuild() }
+            }
+        }
+        watch()
+        reload()
+    }
+
+    func close() {
+        loadTask?.cancel()
+        searchTask?.cancel()
+        watcher?.cancel()
+        watcher = nil
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+    }
+
+    // MARK: Derived state
+
+    var title: String { location.title }
+    var canGoBack: Bool { !backStack.isEmpty }
+    var canGoForward: Bool { !forwardStack.isEmpty }
+    var canGoUp: Bool { location.folderURL.map { $0.path != "/" } ?? false }
+    var canSearch: Bool { location != .otherLocations }
+    var isShowingSearchResults: Bool { searchActive && !trimmedQuery.isEmpty }
+    var showsLocationColumn: Bool { isShowingSearchResults || location == .recent || location == .starred }
+    var trimmedQuery: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var searchPlaceholder: String {
+        location.folderURL != nil ? "Search \(title) and subfolders" : "Filter \(title)"
+    }
+
+    var selectedItems: [FileItem] { displayedItems.filter { selection.contains($0.url) } }
+
+    func items(for urls: Set<URL>) -> [FileItem] { displayedItems.filter { urls.contains($0.url) } }
+
+    /// Context-menu targets: the whole selection if the clicked item is in it, otherwise just that item.
+    func targets(for item: FileItem) -> [FileItem] {
+        selection.contains(item.url) ? selectedItems : [item]
+    }
+
+    var statusText: String? {
+        let sel = selectedItems
+        guard !sel.isEmpty else { return nil }
+        if sel.count == 1 {
+            let i = sel[0]
+            if i.isDirectory {
+                if let c = i.childCount { return "“\(i.name)” selected (containing \(c) item\(c == 1 ? "" : "s"))" }
+                return "“\(i.name)” selected"
+            }
+            return "“\(i.name)” selected (\(i.sizeDescription))"
+        }
+        let folders = sel.filter(\.isDirectory).count
+        let files = sel.count - folders
+        let bytes = Fmt.bytes(sel.compactMap(\.size).reduce(0, +))
+        if files == 0 { return "\(folders) folders selected" }
+        if folders == 0 { return "\(files) items selected (\(bytes))" }
+        return "\(folders) folder\(folders == 1 ? "" : "s") selected, \(files) other item\(files == 1 ? "" : "s") selected (\(bytes))"
+    }
+
+    // MARK: Navigation
+
+    func go(to loc: Location, select: [URL] = []) {
+        if loc == location {
+            if !select.isEmpty { applySelection(Set(select.map(\.path))) }
+            return
+        }
+        backStack.append(location)
+        forwardStack.removeAll()
+        navigate(to: loc, select: select)
+    }
+
+    func goBack() {
+        guard let prev = backStack.popLast() else { return }
+        forwardStack.append(location)
+        navigate(to: prev, select: childToSelect(goingTo: prev))
+    }
+
+    func goForward() {
+        guard let next = forwardStack.popLast() else { return }
+        backStack.append(location)
+        navigate(to: next, select: [])
+    }
+
+    func goUp() {
+        guard canGoUp, let url = location.folderURL else { return }
+        go(to: .folder(url.deletingLastPathComponent()), select: [url])
+    }
+
+    func goHome() { go(to: .home) }
+
+    private func childToSelect(goingTo loc: Location) -> [URL] {
+        guard let cur = location.folderURL, let dest = loc.folderURL,
+              cur.deletingLastPathComponent().path == dest.path else { return [] }
+        return [cur]
+    }
+
+    private func navigate(to loc: Location, select: [URL]) {
+        location = loc
+        if let url = loc.folderURL {
+            if let t = pathTrail, FileNaming.isAncestor(url.path, of: t.path) {
+                // keep the deeper trail
+            } else {
+                pathTrail = url
+            }
+        }
+        selection = []
+        anchor = nil
+        cursor = nil
+        searchTask?.cancel()
+        searchActive = false
+        searchText = ""
+        searchResults = []
+        isSearching = false
+        editingLocation = false
+        errorMessage = nil
+        items = []
+        displayedItems = []
+        pendingSelection = select.isEmpty ? nil : Set(select.map(\.path))
+        watch()
+        reload()
+    }
+
+    // MARK: Loading
+
+    func reload() {
+        let loc = location
+        let starred = Array(Library.shared.starred)
+        let count = Library.shared.countFolderItems
+        loadTask?.cancel()
+        isLoading = true
+        loadTask = Task { [weak self] in
+            let result: Result<[FileItem], Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    switch loc {
+                    case .folder(let url): return .success(try Loader.list(url, countChildren: false))
+                    case .recent: return .success(Loader.recent())
+                    case .starred:
+                        return .success(starred.compactMap { FileItem(url: URL(fileURLWithPath: $0), countChildren: count) })
+                    case .otherLocations: return .success([])
+                    }
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self, !Task.isCancelled, loc == self.location else { return }
+            self.isLoading = false
+            switch result {
+            case .success(let list):
+                self.items = list
+                self.errorMessage = nil
+            case .failure(let e):
+                self.items = []
+                self.errorMessage = Self.describe(e, loc)
+            }
+            self.rebuild()
+            if count, case .success(let list) = result, list.contains(where: \.isDirectory) {
+                self.fillChildCounts(list, for: loc)
+            }
+            if self.isShowingSearchResults { self.runSearch() }
+            if let p = self.pendingSelection {
+                self.pendingSelection = nil
+                self.applySelection(p)
+            }
+        }
+    }
+
+    /// Second loading pass: folder item counts can be slow (network and cloud folders),
+    /// so the listing appears first and the counts fill in afterwards.
+    private func fillChildCounts(_ list: [FileItem], for loc: Location) {
+        loadTask = Task { [weak self] in
+            let counted: [FileItem] = await Task.detached(priority: .utility) {
+                list.map { item in
+                    guard item.isDirectory else { return item }
+                    var copy = item
+                    copy.childCount = (try? FileManager.default.contentsOfDirectory(atPath: item.url.path))?
+                        .filter { !$0.hasPrefix(".") }.count
+                    return copy
+                }
+            }.value
+            guard let self, !Task.isCancelled, loc == self.location else { return }
+            self.items = counted
+            self.rebuild()
+        }
+    }
+
+    private func applySelection(_ paths: Set<String>) {
+        let hits = displayedItems.filter { paths.contains($0.url.path) }
+        selection = Set(hits.map(\.url))
+        cursor = hits.first?.url
+        anchor = hits.first?.url
+    }
+
+    private static func describe(_ e: Error, _ loc: Location) -> String {
+        let ns = e as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoPermissionError {
+            if loc.isTrash {
+                return "macOS protects the Trash. Give Macmap Full Disk Access in System Settings › Privacy & Security to browse it here."
+            }
+            return "You don’t have permission to view the contents of “\(loc.title)”."
+        }
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoSuchFileError {
+            return "The folder “\(loc.title)” doesn’t exist."
+        }
+        return e.localizedDescription
+    }
+
+    func scheduleReload() {
+        reloadWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.reload() } }
+        reloadWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func watch() {
+        watcher?.cancel()
+        watcher = nil
+        guard let url = location.folderURL else { return }
+        let fd = Darwin.open(url.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .link], queue: .main)
+        src.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.scheduleReload() } }
+        src.setCancelHandler { Darwin.close(fd) }
+        src.resume()
+        watcher = src
+    }
+
+    func rebuild() {
+        let lib = Library.shared
+        let q = trimmedQuery
+        var base: [FileItem]
+        if searchActive && !q.isEmpty {
+            base = location.folderURL != nil ? searchResults : items.filter { $0.name.localizedStandardContains(q) }
+        } else {
+            base = items
+        }
+        if !lib.showHidden { base = base.filter { !$0.isHidden } }
+        if searchActive { base = base.filter { searchKind.matches($0) } }
+        if location != .recent || isShowingSearchResults {
+            let key = sortKey, asc = sortAscending, ff = lib.foldersFirst
+            base.sort { Self.ordered($0, $1, key, asc, ff) }
+        }
+        displayedItems = base
+        let valid = Set(base.map(\.url))
+        if !selection.isSubset(of: valid) { selection.formIntersection(valid) }
+    }
+
+    private static func ordered(_ a: FileItem, _ b: FileItem, _ key: SortKey, _ asc: Bool, _ ff: Bool) -> Bool {
+        if ff && a.isDirectory != b.isDirectory { return a.isDirectory }
+        let r: ComparisonResult
+        switch key {
+        case .name: r = a.name.localizedStandardCompare(b.name)
+        case .size: r = a.sortSize == b.sortSize ? .orderedSame : (a.sortSize < b.sortSize ? .orderedAscending : .orderedDescending)
+        case .type: r = a.kind.localizedStandardCompare(b.kind)
+        case .modified: r = a.sortDate.compare(b.sortDate)
+        }
+        if r == .orderedSame { return a.name.localizedStandardCompare(b.name) == .orderedAscending }
+        return asc ? r == .orderedAscending : r == .orderedDescending
+    }
+
+    // MARK: Search
+
+    func beginSearch(with text: String? = nil) {
+        guard canSearch else { return }
+        editingLocation = false
+        searchActive = true
+        if let text { searchText = text }
+        rebuild()
+    }
+
+    func endSearch() {
+        searchTask?.cancel()
+        searchActive = false
+        searchText = ""
+        searchResults = []
+        isSearching = false
+        rebuild()
+    }
+
+    private func runSearch() {
+        searchTask?.cancel()
+        let q = trimmedQuery
+        guard searchActive, !q.isEmpty, case .folder(let root) = location else {
+            searchResults = []
+            isSearching = false
+            rebuild()
+            return
+        }
+        isSearching = true
+        rebuild()   // show the previous results (or a spinner) instead of the unfiltered folder
+        let hidden = Library.shared.showHidden
+        let full = fullTextSearch
+        searchTask = Task.detached(priority: .userInitiated) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { return }
+            let results = Loader.search(root: root, query: q, showHidden: hidden, fullText: full,
+                                        isCancelled: { Task.isCancelled })
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.trimmedQuery == q, self.location == .folder(root) else { return }
+                self.searchResults = results
+                self.isSearching = false
+                self.rebuild()
+            }
+        }
+    }
+
+    // MARK: Location entry
+
+    func beginLocationEdit() {
+        searchActive = false
+        locationText = location.folderURL?.path ?? ""
+        editingLocation = true
+    }
+
+    func commitLocation() {
+        var text = locationText.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { editingLocation = false; return }
+        switch text {
+        case "recent:///", "recent:": editingLocation = false; go(to: .recent); return
+        case "starred:///", "starred:": editingLocation = false; go(to: .starred); return
+        case "trash:///", "trash:": editingLocation = false; go(to: .trash); return
+        case "other-locations:///", "computer:///": editingLocation = false; go(to: .otherLocations); return
+        default: break
+        }
+        if text.hasPrefix("file://"), let u = URL(string: text) { text = u.path }
+        if text.contains("://") {
+            if let u = URL(string: text) { NSWorkspace.shared.open(u) }
+            editingLocation = false
+            return
+        }
+        text = (text as NSString).expandingTildeInPath
+        if !text.hasPrefix("/"), let base = location.folderURL { text = base.appendingPathComponent(text).path }
+        let url = URL(fileURLWithPath: text).standardizedFileURL
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            window?.showError("Unable to find the requested location “\(locationText)”.")
+            return
+        }
+        editingLocation = false
+        if isDir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: url.path) {
+            go(to: .folder(url))
+        } else {
+            go(to: .folder(url.deletingLastPathComponent()), select: [url])
+        }
+    }
+
+    // MARK: Selection
+
+    func click(_ item: FileItem, modifiers: NSEvent.ModifierFlags) {
+        window?.clearFirstResponder()
+        if modifiers.contains(.command) {
+            if selection.contains(item.url) { selection.remove(item.url) } else { selection.insert(item.url) }
+            anchor = item.url
+        } else if modifiers.contains(.shift), let a = anchor,
+                  let ai = displayedItems.firstIndex(where: { $0.url == a }),
+                  let bi = displayedItems.firstIndex(where: { $0.url == item.url }) {
+            selection = Set(displayedItems[min(ai, bi)...max(ai, bi)].map(\.url))
+        } else {
+            selection = [item.url]
+            anchor = item.url
+        }
+        cursor = item.url
+    }
+
+    func clearSelectionFromBackground() {
+        window?.clearFirstResponder()
+        selection = []
+    }
+
+    func selectAll() { selection = Set(displayedItems.map(\.url)) }
+
+    func moveCursor(_ delta: Int, extend: Bool) {
+        let list = displayedItems
+        guard !list.isEmpty else { return }
+        let n: Int
+        if let c = cursor, let i = list.firstIndex(where: { $0.url == c }) {
+            n = min(max(i + delta, 0), list.count - 1)
+        } else {
+            n = delta >= 0 ? 0 : list.count - 1
+        }
+        moveCursor(to: n, extend: extend)
+    }
+
+    func moveCursor(to n: Int, extend: Bool) {
+        let list = displayedItems
+        guard list.indices.contains(n) else { return }
+        let url = list[n].url
+        if extend, let a = anchor, let ai = list.firstIndex(where: { $0.url == a }) {
+            selection = Set(list[min(ai, n)...max(ai, n)].map(\.url))
+        } else {
+            selection = [url]
+            anchor = url
+        }
+        cursor = url
+    }
+
+    // MARK: Opening
+
+    func open(_ targets: [FileItem]) {
+        guard !targets.isEmpty else { return }
+        let dirs = targets.filter(\.isDirectory)
+        let files = targets.filter { !$0.isDirectory }
+        if dirs.count == 1 && files.isEmpty {
+            go(to: .folder(dirs[0].url))
+            return
+        }
+        for d in dirs { window?.newTab(.folder(d.url), activate: false) }
+        for f in files { NSWorkspace.shared.open(f.url) }
+    }
+
+    func openSelection() { open(selectedItems) }
+
+    func openInNewTabs(_ targets: [FileItem]) {
+        for d in targets where d.isDirectory { window?.newTab(.folder(d.url), activate: false) }
+    }
+
+    func openInNewWindow(_ targets: [FileItem]) {
+        for d in targets where d.isDirectory { window?.openWindowHandler?(d.url) }
+    }
+
+    func openItemLocation(_ item: FileItem) {
+        go(to: .folder(item.url.deletingLastPathComponent()), select: [item.url])
+    }
+
+    func setViewMode(_ m: ViewMode) {
+        viewMode = m
+        Library.shared.defaultViewMode = m
+    }
+
+    // MARK: Undo
+
+    private func registerUndo(_ name: String, _ handler: @escaping @MainActor (TabModel) -> Void) {
+        guard let um = window?.undoManager else { return }
+        um.registerUndo(withTarget: self) { t in MainActor.assumeIsolated { handler(t) } }
+        um.setActionName(name)
+    }
+
+    func performMoves(_ pairs: [(URL, URL)], name: String) {
+        var done: [(URL, URL)] = []
+        var errors: [String] = []
+        for (from, to) in pairs {
+            do {
+                try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: from, to: to)
+                Library.shared.itemMoved(from: from, to: to)
+                done.append((from, to))
+            } catch {
+                errors.append("\(from.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        if !done.isEmpty {
+            registerUndo(name) { $0.performMoves(done.map { ($0.1, $0.0) }, name: name) }
+            if let cur = location.folderURL {
+                let here = done.map(\.1).filter { $0.deletingLastPathComponent().path == cur.path }
+                if !here.isEmpty { pendingSelection = Set(here.map(\.path)) }
+            }
+        }
+        if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
+        window?.reloadAllTabs()
+    }
+
+    // MARK: Clipboard
+
+    func copy(_ urls: [URL], cut: Bool) {
+        guard !urls.isEmpty else { return }
+        FileClipboard.shared.set(urls, cut: cut)
+        window?.showToast(cut ? "\(urls.count == 1 ? "“\(urls[0].lastPathComponent)”" : "\(urls.count) items") will be moved if you paste"
+                              : "\(urls.count == 1 ? "“\(urls[0].lastPathComponent)”" : "\(urls.count) items") copied", undo: false)
+    }
+
+    func paste(into dest: URL? = nil) {
+        guard let dest = dest ?? location.folderURL else { return }
+        let (urls, cut) = FileClipboard.shared.read()
+        guard !urls.isEmpty else { return }
+        transfer(urls, to: dest, move: cut)
+        if cut { FileClipboard.shared.clearCut() }
+    }
+
+    // MARK: Transfers (copy / move, off the main thread)
+
+    func transfer(_ urls: [URL], to dest: URL, move: Bool) {
+        let op = FileOperation(sources: urls, destination: dest, move: move)
+        op.onFinish = { [weak self] op in
+            // Stopping on purpose isn't an error; the panel already says what happened.
+            self?.finishTransfer(op.completed, move: move, errors: op.phase == .cancelled ? [] : op.errors, dest: dest)
+        }
+        op.start()
+        window?.operationStarted(op)
+    }
+
+    private func finishTransfer(_ pairs: [(URL, URL)], move: Bool, errors: [String], dest: URL) {
+        if !pairs.isEmpty {
+            if move {
+                for (a, b) in pairs { Library.shared.itemMoved(from: a, to: b) }
+                registerUndo("Move") { $0.performMoves(pairs.map { ($0.1, $0.0) }, name: "Move") }
+            } else {
+                let created = pairs.map(\.1)
+                registerUndo("Copy") { $0.trash(created, toast: false) }
+            }
+            if dest.path == location.folderURL?.path { pendingSelection = Set(pairs.map { $0.1.path }) }
+            window?.reloadAllTabs()
+        }
+        if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
+    }
+
+    func handleDrop(_ providers: [NSItemProvider], into dest: URL) -> Bool {
+        let forceCopy = NSEvent.modifierFlags.contains(.option)
+        Task {
+            let urls = await providers.fileURLs()
+            guard !urls.isEmpty else { return }
+            if dest.path == Location.trashURL.path { trash(urls); return }
+            let move = !forceCopy && urls.allSatisfy { Loader.sameVolume($0, dest) }
+            transfer(urls, to: dest, move: move)
+        }
+        return true
+    }
+
+    // MARK: Trash & delete
+
+    func trashSelection() { trash(selectedItems.map(\.url)) }
+
+    func trash(_ urls: [URL], toast: Bool = true) {
+        guard !urls.isEmpty else { return }
+        if location.isTrash && urls.allSatisfy({ $0.deletingLastPathComponent().path == Location.trashURL.path }) {
+            window?.confirmDeletePermanently(urls)
+            return
+        }
+        var pairs: [(URL, URL)] = []
+        var errors: [String] = []
+        for u in urls {
+            var out: NSURL?
+            do {
+                try FileManager.default.trashItem(at: u, resultingItemURL: &out)
+                if let o = out as URL? { pairs.append((u, o)) }
+            } catch {
+                errors.append("\(u.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        if !pairs.isEmpty {
+            registerUndo("Move to Trash") { $0.performMoves(pairs.map { ($0.1, $0.0) }, name: "Move to Trash") }
+            if toast {
+                window?.showToast(pairs.count == 1 ? "“\(pairs[0].0.lastPathComponent)” moved to trash"
+                                                   : "\(pairs.count) items moved to trash", undo: true)
+            }
+        }
+        if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
+        window?.reloadAllTabs()
+    }
+
+    func deletePermanently(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        Operations.shared.running += 1
+        Task.detached { [weak self] in
+            var errors: [String] = []
+            for u in urls {
+                do { try FileManager.default.removeItem(at: u) }
+                catch { errors.append("\(u.lastPathComponent): \(error.localizedDescription)") }
+            }
+            let errs = errors
+            await MainActor.run {
+                Operations.shared.running -= 1
+                if !errs.isEmpty { self?.window?.showError(errs.joined(separator: "\n")) }
+                self?.window?.reloadAllTabs()
+            }
+        }
+    }
+
+    func emptyTrash() {
+        let trash = Location.trashURL
+        guard let contents = try? FileManager.default.contentsOfDirectory(at: trash, includingPropertiesForKeys: nil) else {
+            // No direct access to ~/.Trash: ask Finder to do it.
+            var err: NSDictionary?
+            NSAppleScript(source: "tell application \"Finder\" to empty trash")?.executeAndReturnError(&err)
+            if let err { window?.showError("Couldn’t empty the Trash: \(err[NSAppleScript.errorMessage] ?? "unknown error")") }
+            reload()
+            return
+        }
+        deletePermanently(contents)
+    }
+
+    // MARK: Create / rename
+
+    func rename(_ url: URL, to newName: String) {
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != url.lastPathComponent else { return }
+        guard !name.contains("/") else { window?.showError("File names cannot contain “/”."); return }
+        let dest = url.deletingLastPathComponent().appendingPathComponent(name)
+        let caseOnly = dest.path.lowercased() == url.path.lowercased()
+        if !caseOnly && FileManager.default.fileExists(atPath: dest.path) {
+            window?.showError("The name “\(name)” is already used in this location. Please use a different name.")
+            return
+        }
+        do {
+            if caseOnly {
+                let tmp = url.deletingLastPathComponent().appendingPathComponent(".macmap-rename-\(UUID().uuidString)")
+                try FileManager.default.moveItem(at: url, to: tmp)
+                try FileManager.default.moveItem(at: tmp, to: dest)
+            } else {
+                try FileManager.default.moveItem(at: url, to: dest)
+            }
+            Library.shared.itemMoved(from: url, to: dest)
+            registerUndo("Rename") { $0.performMoves([(dest, url)], name: "Rename") }
+            pendingSelection = [dest.path]
+            reload()
+        } catch {
+            window?.showError(error.localizedDescription)
+        }
+    }
+
+    func createFolder(named raw: String) {
+        guard let dir = location.folderURL else { return }
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.contains("/") else { window?.showError("“\(raw)” is not a valid folder name."); return }
+        let url = dir.appendingPathComponent(name)
+        guard !FileManager.default.fileExists(atPath: url.path) else {
+            window?.showError("A folder named “\(name)” already exists.")
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            registerUndo("New Folder") { $0.trash([url], toast: false) }
+            pendingSelection = [url.path]
+            reload()
+        } catch {
+            window?.showError(error.localizedDescription)
+        }
+    }
+
+    func createFile(named raw: String, template: URL? = nil) {
+        guard let dir = location.folderURL else { return }
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.contains("/") else { window?.showError("“\(raw)” is not a valid file name."); return }
+        let url = FileNaming.unique(dir.appendingPathComponent(name), isDirectory: false, copy: false)
+        do {
+            if let template { try FileManager.default.copyItem(at: template, to: url) }
+            else if !FileManager.default.createFile(atPath: url.path, contents: Data()) {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            registerUndo("New Document") { $0.trash([url], toast: false) }
+            pendingSelection = [url.path]
+            reload()
+        } catch {
+            window?.showError(error.localizedDescription)
+        }
+    }
+
+    func makeLinks(_ urls: [URL]) {
+        guard let dir = location.folderURL else { return }
+        var created: [URL] = []
+        for u in urls {
+            let link = FileNaming.unique(dir.appendingPathComponent("Link to \(u.lastPathComponent)"), isDirectory: true, copy: false)
+            do { try FileManager.default.createSymbolicLink(at: link, withDestinationURL: u); created.append(link) }
+            catch { window?.showError(error.localizedDescription) }
+        }
+        if !created.isEmpty {
+            registerUndo("Make Link") { $0.trash(created, toast: false) }
+            pendingSelection = Set(created.map(\.path))
+            reload()
+        }
+    }
+
+    // MARK: Archives
+
+    func compress(_ urls: [URL]) {
+        guard let first = urls.first else { return }
+        let dir = first.deletingLastPathComponent()
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir)
+        let base = urls.count == 1 ? (isDir.boolValue ? first.lastPathComponent : first.deletingPathExtension().lastPathComponent) : "Archive"
+        let dest = FileNaming.unique(dir.appendingPathComponent(base + ".zip"), isDirectory: false, copy: false)
+        Operations.shared.running += 1
+        Task.detached { [weak self] in
+            let r: Shell.Result
+            if urls.count == 1 {
+                r = Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", first.path, dest.path])
+            } else {
+                r = Shell.run("/usr/bin/zip", ["-r", "-y", "-q", dest.path] + urls.map(\.lastPathComponent), cwd: dir)
+            }
+            await MainActor.run {
+                Operations.shared.running -= 1
+                guard let self else { return }
+                if r.status != 0 { self.window?.showError("Compression failed.\n\(r.output)"); return }
+                self.registerUndo("Compress") { $0.trash([dest], toast: false) }
+                if dir.path == self.location.folderURL?.path { self.pendingSelection = [dest.path] }
+                self.reload()
+            }
+        }
+    }
+
+    func extract(_ url: URL) {
+        let dir = url.deletingLastPathComponent()
+        var base = url
+        let known: Set<String> = ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "tbz", "txz"]
+        while known.contains(base.pathExtension.lowercased()) { base = base.deletingPathExtension() }
+        let out = FileNaming.unique(dir.appendingPathComponent(base.lastPathComponent), isDirectory: true, copy: false)
+        Operations.shared.running += 1
+        Task.detached { [weak self] in
+            try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+            let r: Shell.Result
+            if url.pathExtension.lowercased() == "zip" {
+                r = Shell.run("/usr/bin/ditto", ["-x", "-k", url.path, out.path])
+            } else {
+                r = Shell.run("/usr/bin/tar", ["-xf", url.path, "-C", out.path])
+            }
+            if r.status != 0 { try? FileManager.default.removeItem(at: out) }
+            await MainActor.run {
+                Operations.shared.running -= 1
+                guard let self else { return }
+                if r.status != 0 { self.window?.showError("Extraction failed.\n\(r.output)"); return }
+                self.registerUndo("Extract") { $0.trash([out], toast: false) }
+                if dir.path == self.location.folderURL?.path { self.pendingSelection = [out.path] }
+                self.reload()
+            }
+        }
+    }
+
+    // MARK: Stars & bookmarks
+
+    func toggleStar(_ urls: [URL]) { Library.shared.toggleStar(urls) }
+    func toggleStarSelection() { toggleStar(Array(selection)) }
+
+    func bookmarkCurrent() {
+        guard let url = location.folderURL else { return }
+        Library.shared.toggleBookmark(url)
+        window?.showToast(Library.shared.isBookmarked(url) ? "“\(title)” added to bookmarks" : "“\(title)” removed from bookmarks", undo: false)
+    }
+}

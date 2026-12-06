@@ -1,0 +1,373 @@
+import Foundation
+import AppKit
+import CoreServices
+import UniformTypeIdentifiers
+
+// MARK: - File item
+
+struct FileItem: Identifiable, Hashable, Sendable {
+    let url: URL
+    let name: String
+    let isDirectory: Bool
+    let isPackage: Bool
+    let isHidden: Bool
+    let isSymlink: Bool
+    let size: Int64?
+    let modified: Date?
+    let created: Date?
+    let contentType: UTType?
+    let kind: String
+    var childCount: Int?
+    var lastUsed: Date?
+
+    var id: URL { url }
+
+    static func == (l: FileItem, r: FileItem) -> Bool {
+        l.url == r.url && l.modified == r.modified && l.size == r.size && l.childCount == r.childCount && l.lastUsed == r.lastUsed
+    }
+    func hash(into h: inout Hasher) { h.combine(url) }
+
+    static let resourceKeys: [URLResourceKey] = [
+        .isDirectoryKey, .isPackageKey, .isHiddenKey, .isSymbolicLinkKey,
+        .fileSizeKey, .contentModificationDateKey, .creationDateKey, .contentTypeKey,
+    ]
+
+    init?(url: URL, countChildren: Bool = false) {
+        guard let v = try? url.resourceValues(forKeys: Set(Self.resourceKeys)) else { return nil }
+        self.url = url
+        name = url.lastPathComponent
+        var dir = v.isDirectory ?? false
+        var pkg = v.isPackage ?? false
+        var type = v.contentType
+        let link = v.isSymbolicLink ?? false
+        if link, let rv = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .contentTypeKey]) {
+            dir = rv.isDirectory ?? false
+            pkg = rv.isPackage ?? false
+            type = rv.contentType ?? type
+        }
+        isPackage = pkg
+        isDirectory = dir && !pkg
+        isSymlink = link
+        isHidden = (v.isHidden ?? false) || name.hasPrefix(".")
+        size = isDirectory ? nil : v.fileSize.map(Int64.init)
+        modified = v.contentModificationDate
+        created = v.creationDate
+        contentType = type
+        kind = isDirectory ? "Folder" : (type?.localizedDescription ?? "Document")
+        if countChildren && isDirectory {
+            childCount = (try? FileManager.default.contentsOfDirectory(atPath: url.path))?
+                .filter { !$0.hasPrefix(".") }.count
+        }
+    }
+
+    var sortSize: Int64 { isDirectory ? Int64(childCount ?? 0) : (size ?? 0) }
+    var sortDate: Date { modified ?? .distantPast }
+
+    var sizeDescription: String {
+        if isDirectory {
+            guard let c = childCount else { return "—" }
+            return c == 1 ? "1 item" : "\(c) items"
+        }
+        return size.map { Fmt.bytes($0) } ?? "—"
+    }
+
+    var wantsThumbnail: Bool {
+        guard let t = contentType else { return false }
+        return t.conforms(to: .image) || t.conforms(to: .movie) || t.conforms(to: .pdf)
+    }
+
+    var isArchive: Bool {
+        if contentType?.conforms(to: .archive) == true { return true }
+        return ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "tbz", "txz"].contains(url.pathExtension.lowercased())
+    }
+
+    var parentDisplay: String {
+        (url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
+    }
+}
+
+// MARK: - Locations
+
+enum Location: Hashable, Sendable {
+    case folder(URL)
+    case recent
+    case starred
+    case otherLocations
+
+    static let homeURL = FileManager.default.homeDirectoryForCurrentUser
+    static var trashURL: URL { homeURL.appendingPathComponent(".Trash") }
+    static var home: Location { .folder(homeURL) }
+    static var trash: Location { .folder(trashURL) }
+    static func place(_ name: String) -> Location { .folder(homeURL.appendingPathComponent(name)) }
+
+    var folderURL: URL? {
+        if case .folder(let u) = self { return u }
+        return nil
+    }
+
+    var isTrash: Bool { folderURL?.path == Location.trashURL.path }
+
+    var title: String {
+        switch self {
+        case .recent: return "Recent"
+        case .starred: return "Starred"
+        case .otherLocations: return "Other Locations"
+        case .folder(let u):
+            if u.path == Location.homeURL.path { return "Home" }
+            if isTrash { return "Trash" }
+            return FileManager.default.displayName(atPath: u.path)
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .recent: return "clock"
+        case .starred: return "star"
+        case .otherLocations: return "plus"
+        case .folder(let u):
+            if u.path == Location.homeURL.path { return "house" }
+            if isTrash { return "trash" }
+            if u.path == "/" { return "internaldrive" }
+            return "folder"
+        }
+    }
+
+    static func == (a: Location, b: Location) -> Bool {
+        switch (a, b) {
+        case let (.folder(x), .folder(y)): return x.path == y.path
+        case (.recent, .recent), (.starred, .starred), (.otherLocations, .otherLocations): return true
+        default: return false
+        }
+    }
+
+    func hash(into h: inout Hasher) {
+        switch self {
+        case .folder(let u): h.combine(0); h.combine(u.path)
+        case .recent: h.combine(1)
+        case .starred: h.combine(2)
+        case .otherLocations: h.combine(3)
+        }
+    }
+}
+
+// MARK: - View / sort / search options
+
+enum ViewMode: String, Hashable { case list, grid }
+
+enum SortKey: String, CaseIterable, Identifiable {
+    case name, size, type, modified
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .name: return "Name"
+        case .size: return "Size"
+        case .type: return "Type"
+        case .modified: return "Last Modified"
+        }
+    }
+}
+
+enum SearchKind: String, CaseIterable, Identifiable {
+    case any, folders, documents, images, audio, video, archives
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .any: return "Anything"
+        case .folders: return "Folders"
+        case .documents: return "Documents"
+        case .images: return "Pictures"
+        case .audio: return "Music"
+        case .video: return "Videos"
+        case .archives: return "Archives"
+        }
+    }
+    func matches(_ i: FileItem) -> Bool {
+        switch self {
+        case .any: return true
+        case .folders: return i.isDirectory
+        default: break
+        }
+        guard !i.isDirectory, let t = i.contentType else { return false }
+        switch self {
+        case .documents:
+            return [UTType.text, .pdf, .presentation, .spreadsheet, .rtf, .compositeContent].contains { t.conforms(to: $0) }
+        case .images: return t.conforms(to: .image)
+        case .audio: return t.conforms(to: .audio)
+        case .video: return t.conforms(to: .movie)
+        case .archives: return i.isArchive
+        default: return true
+        }
+    }
+}
+
+// MARK: - Formatting
+
+enum Fmt {
+    static func bytes(_ n: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+    }
+
+    static func date(_ d: Date?) -> String {
+        guard let d else { return "—" }
+        let cal = Calendar.current
+        if cal.isDateInToday(d) { return d.formatted(date: .omitted, time: .shortened) }
+        if cal.isDateInYesterday(d) { return "Yesterday" }
+        if cal.isDate(d, equalTo: .now, toGranularity: .year) {
+            return d.formatted(.dateTime.day().month(.abbreviated))
+        }
+        return d.formatted(.dateTime.day().month(.abbreviated).year())
+    }
+
+    static func longDate(_ d: Date?) -> String {
+        guard let d else { return "—" }
+        return d.formatted(date: .long, time: .shortened)
+    }
+}
+
+// MARK: - Naming
+
+enum FileNaming {
+    /// Returns a URL that does not exist yet. `copy` uses GNOME's "name (copy).ext" style.
+    static func unique(_ url: URL, isDirectory: Bool, copy: Bool) -> URL {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) { return url }
+        let dir = url.deletingLastPathComponent()
+        let ext = isDirectory ? "" : url.pathExtension
+        let base = ext.isEmpty ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
+        var i = 1
+        while true {
+            let suffix = copy ? (i == 1 ? " (copy)" : " (copy \(i))") : " (\(i + 1))"
+            let candidate = dir.appendingPathComponent(base + suffix + (ext.isEmpty ? "" : "." + ext))
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            i += 1
+        }
+    }
+
+    static func isAncestor(_ a: String, of b: String) -> Bool {
+        if a == b { return true }
+        let prefix = a.hasSuffix("/") ? a : a + "/"
+        return b.hasPrefix(prefix)
+    }
+}
+
+// MARK: - Shell
+
+enum Shell {
+    struct Result { let status: Int32; let output: String }
+
+    static func run(_ path: String, _ args: [String], cwd: URL? = nil) -> Result {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        if let cwd { p.currentDirectoryURL = cwd }
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return Result(status: -1, output: error.localizedDescription) }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return Result(status: p.terminationStatus, output: String(decoding: data, as: UTF8.self))
+    }
+}
+
+// MARK: - Loading (runs off the main thread)
+
+enum Loader {
+    static func list(_ dir: URL, countChildren: Bool) throws -> [FileItem] {
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: FileItem.resourceKeys, options: [])
+        return urls.compactMap { FileItem(url: $0, countChildren: countChildren) }
+    }
+
+    static func recent() -> [FileItem] {
+        let home = Location.homeURL.path
+        let r = Shell.run("/usr/bin/mdfind", [
+            "-onlyin", home,
+            "kMDItemLastUsedDate >= $time.today(-30) && kMDItemContentTypeTree != public.folder",
+        ])
+        var out: [FileItem] = []
+        for line in r.output.split(separator: "\n") {
+            let path = String(line)
+            guard path.hasPrefix("/"), !path.contains("/Library/"), !path.contains("/.") else { continue }
+            guard var item = FileItem(url: URL(fileURLWithPath: path)) else { continue }
+            if let md = MDItemCreateWithURL(kCFAllocatorDefault, item.url as CFURL),
+               let d = MDItemCopyAttribute(md, kMDItemLastUsedDate) as? Date {
+                item.lastUsed = d
+            }
+            out.append(item)
+            if out.count >= 500 { break }
+        }
+        out.sort { ($0.lastUsed ?? .distantPast) > ($1.lastUsed ?? .distantPast) }
+        return Array(out.prefix(200))
+    }
+
+    static func search(root: URL, query: String, showHidden: Bool, fullText: Bool,
+                       isCancelled: () -> Bool) -> [FileItem] {
+        var out: [FileItem] = []
+        if fullText {
+            let r = Shell.run("/usr/bin/mdfind", ["-onlyin", root.path, query])
+            for line in r.output.split(separator: "\n") where line.hasPrefix("/") {
+                if isCancelled() || out.count >= 1000 { break }
+                guard let i = FileItem(url: URL(fileURLWithPath: String(line))) else { continue }
+                if !showHidden && i.isHidden { continue }
+                out.append(i)
+            }
+            return out
+        }
+        var opts: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
+        if !showHidden { opts.insert(.skipsHiddenFiles) }
+        guard let e = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: FileItem.resourceKeys,
+            options: opts, errorHandler: { _, _ in true })
+        else { return [] }
+        let terms = query.split(separator: " ").map(String.init)
+        while let u = e.nextObject() as? URL {
+            if isCancelled() || out.count >= 2000 { break }
+            let name = u.lastPathComponent
+            if terms.allSatisfy({ name.localizedStandardContains($0) }), let i = FileItem(url: u) {
+                out.append(i)
+            }
+        }
+        return out
+    }
+
+    static func folderStats(_ url: URL, isCancelled: () -> Bool) -> (bytes: Int64, items: Int) {
+        guard let e = FileManager.default.enumerator(
+            at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [], errorHandler: { _, _ in true })
+        else { return (0, 0) }
+        var total: Int64 = 0
+        var count = 0
+        while let u = e.nextObject() as? URL {
+            if isCancelled() { break }
+            count += 1
+            if let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true {
+                total += Int64(v.fileSize ?? 0)
+            }
+        }
+        return (total, count)
+    }
+
+    static func sameVolume(_ a: URL, _ b: URL) -> Bool {
+        let va = (try? a.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+        let vb = (try? b.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+        guard let va, let vb else { return false }
+        return va.isEqual(vb)
+    }
+}
+
+extension NSItemProvider {
+    func fileURL() async -> URL? {
+        await withCheckedContinuation { c in
+            _ = self.loadObject(ofClass: URL.self) { url, _ in c.resume(returning: url) }
+        }
+    }
+}
+
+extension Array where Element == NSItemProvider {
+    func fileURLs() async -> [URL] {
+        var r: [URL] = []
+        for p in self { if let u = await p.fileURL() { r.append(u) } }
+        return r
+    }
+}
