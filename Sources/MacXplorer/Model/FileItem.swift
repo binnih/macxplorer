@@ -227,10 +227,16 @@ enum Fmt {
 // MARK: - Naming
 
 enum FileNaming {
+    /// True if anything is at `path`, including a symlink whose target is missing.
+    /// (`fileExists` follows links, so a broken link would look free and writing there would follow it.)
+    static func occupied(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0
+    }
+
     /// Returns a URL that does not exist yet. `copy` uses GNOME's "name (copy).ext" style.
     static func unique(_ url: URL, isDirectory: Bool, copy: Bool) -> URL {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) { return url }
+        if !occupied(url.path) { return url }
         let dir = url.deletingLastPathComponent()
         let ext = isDirectory ? "" : url.pathExtension
         let base = ext.isEmpty ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
@@ -238,7 +244,7 @@ enum FileNaming {
         while true {
             let suffix = copy ? (i == 1 ? " (copy)" : " (copy \(i))") : " (\(i + 1))"
             let candidate = dir.appendingPathComponent(base + suffix + (ext.isEmpty ? "" : "." + ext))
-            if !fm.fileExists(atPath: candidate.path) { return candidate }
+            if !occupied(candidate.path) { return candidate }
             i += 1
         }
     }

@@ -121,6 +121,9 @@ struct PermissionsPane: View {
     @State private var group = "—"
     @State private var isDir = false
     @State private var error: String?
+    /// For a symlink: the item it points to. Its permissions are shown, read-only, because changing
+    /// permissions through a link changes the original item, not the link.
+    @State private var linkTarget: URL?
 
     private var fileOptions: [(Int, String)] { [(0, "None"), (4, "Read-only"), (6, "Read and write")] }
     private var dirOptions: [(Int, String)] {
@@ -129,6 +132,12 @@ struct PermissionsPane: View {
 
     var body: some View {
         Form {
+            if let linkTarget {
+                Section {
+                    Text("This is a link. These are the permissions of the original item, “\(linkTarget.path)”. To change them, open the original’s Properties.")
+                        .foregroundStyle(.secondary)
+                }
+            }
             Section("Owner — \(owner)") {
                 accessPicker(shift: 6)
             }
@@ -151,6 +160,7 @@ struct PermissionsPane: View {
             }
         }
         .formStyle(.grouped)
+        .disabled(linkTarget != nil)
         .onAppear(perform: load)
     }
 
@@ -174,7 +184,16 @@ struct PermissionsPane: View {
     }
 
     private func load() {
-        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return }
+        var path = url.path
+        if (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil {
+            let target = url.resolvingSymlinksInPath()
+            linkTarget = target
+            path = target.path
+        }
+        guard let a = try? FileManager.default.attributesOfItem(atPath: path) else {
+            if linkTarget != nil { error = "The original item can’t be found." }
+            return
+        }
         perms = (a[.posixPermissions] as? Int) ?? 0
         owner = (a[.ownerAccountName] as? String) ?? "—"
         group = (a[.groupOwnerAccountName] as? String) ?? "—"
@@ -182,6 +201,7 @@ struct PermissionsPane: View {
     }
 
     private func apply(_ p: Int) {
+        guard linkTarget == nil else { return }   // never change permissions through a link
         do {
             try FileManager.default.setAttributes([.posixPermissions: p], ofItemAtPath: url.path)
             perms = p

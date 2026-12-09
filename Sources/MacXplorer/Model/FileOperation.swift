@@ -134,9 +134,8 @@ enum TransferEngine {
             }
             switch copyTree(item, control: control, counter: counter) {
             case .done:
-                if move {
-                    do { try fm.removeItem(at: item.src) }
-                    catch { result.errors.append("Copied “\(item.src.lastPathComponent)” but couldn’t remove the original: \(error.localizedDescription)") }
+                if move && !removeCopied(item) {
+                    result.errors.append("Moved “\(item.src.lastPathComponent)”, but some items weren’t copied (or couldn’t be removed) and were left in the original location.")
                 }
                 result.pairs.append((item.src, item.target))
             case .cancelled:
@@ -219,6 +218,23 @@ enum TransferEngine {
             }
         }
         return .done
+    }
+
+    /// After copying between volumes for a move, removes only what was copied, deepest first. Anything the copy
+    /// didn't include (sockets, pipes, files added during the move) stays, along with the folders holding it.
+    /// Returns false if anything was left behind.
+    private static func removeCopied(_ item: Item) -> Bool {
+        var clean = true
+        for entry in item.entries.reversed() {
+            let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
+            switch entry.kind {
+            case .dir:
+                if Darwin.rmdir(s.path) != 0 { clean = false }   // fails, by design, if anything is still inside
+            case .file, .link:
+                if Darwin.unlink(s.path) != 0 && errno != ENOENT { clean = false }
+            }
+        }
+        return clean
     }
 
     private static func posixError() -> NSError {

@@ -734,17 +734,33 @@ final class TabModel: Identifiable {
         let dest = FileNaming.unique(dir.appendingPathComponent(base + ".zip"), isDirectory: false, copy: false)
         Operations.shared.running += 1
         Task.detached { [weak self] in
-            let r: Shell.Result
-            if urls.count == 1 {
-                r = Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", first.path, dest.path])
-            } else {
-                // "./" keeps names that start with "-" (e.g. a file called "-m") from being read as zip options.
-                r = Shell.run("/usr/bin/zip", ["-r", "-y", "-q", dest.path] + urls.map { "./" + $0.lastPathComponent }, cwd: dir)
+            // Build the archive in a private temporary folder, then move it into place. Moving never follows
+            // a symlink and fails if something appeared at `dest` meanwhile, so the archive can't be redirected.
+            var r = Shell.Result(status: -1, output: "Couldn’t create a temporary folder.")
+            let fm = FileManager.default
+            let sameVolume = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: dir, create: true)
+            // Some network shares can't host one; then use the user's own temporary folder.
+            let fallback = fm.temporaryDirectory.appendingPathComponent("MacXplorer-\(UUID().uuidString)")
+            if let tmpDir = sameVolume ?? ((try? fm.createDirectory(at: fallback, withIntermediateDirectories: false,
+                                                                     attributes: [.posixPermissions: 0o700])) != nil ? fallback : nil) {
+                let tmp = tmpDir.appendingPathComponent(dest.lastPathComponent)
+                if urls.count == 1 {
+                    r = Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", first.path, tmp.path])
+                } else {
+                    // "./" keeps names that start with "-" (e.g. a file called "-m") from being read as zip options.
+                    r = Shell.run("/usr/bin/zip", ["-r", "-y", "-q", tmp.path] + urls.map { "./" + $0.lastPathComponent }, cwd: dir)
+                }
+                if r.status == 0 {
+                    do { try FileManager.default.moveItem(at: tmp, to: dest) }
+                    catch { r = Shell.Result(status: -1, output: error.localizedDescription) }
+                }
+                try? FileManager.default.removeItem(at: tmpDir)
             }
+            let result = r
             await MainActor.run {
                 Operations.shared.running -= 1
                 guard let self else { return }
-                if r.status != 0 { self.window?.showError("Compression failed.\n\(r.output)"); return }
+                if result.status != 0 { self.window?.showError("Compression failed.\n\(result.output)"); return }
                 self.registerUndo("Compress") { $0.trash([dest], toast: false) }
                 if dir.path == self.location.folderURL?.path { self.pendingSelection = [dest.path] }
                 self.reload()
