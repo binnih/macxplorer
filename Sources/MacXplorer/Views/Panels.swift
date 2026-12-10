@@ -32,45 +32,58 @@ struct PropertiesView: View {
 struct GeneralPane: View {
     let urls: [URL]
     @State private var sizeText = "Calculating…"
+    @State private var info: Info?
+
+    /// Everything shown that reads the disk. Loaded once, off the main thread: `body` runs on every redraw,
+    /// and on a busy network share each lookup can stall.
+    private struct Info: Sendable {
+        var items: [FileItem]
+        var linkTarget: String?
+        var accessed: Date?
+        var opensWith: String?
+        var volume: String?
+        var free: Int64?
+    }
 
     var body: some View {
-        let items = urls.compactMap { FileItem(url: $0) }
+        let items = info?.items ?? []
+        let single = urls.count == 1
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 14) {
-                    if items.count == 1, let f = items.first {
+                    if single, let f = items.first {
                         IconView(item: f, size: 64, thumbnails: true)
+                    } else if single {
+                        Color.clear.frame(width: 64, height: 64)
                     } else {
                         Image(systemName: "doc.on.doc").font(.system(size: 44)).frame(width: 64, height: 64)
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(items.count == 1 ? items[0].name : "\(items.count) items")
+                        Text(single ? urls[0].lastPathComponent : "\(info == nil ? urls.count : items.count) items")
                             .font(.title3.weight(.semibold))
                             .textSelection(.enabled)
-                        Text(items.count == 1 ? items[0].kind : "Multiple items")
+                        Text(single ? (items.first?.kind ?? " ") : "Multiple items")
                             .foregroundStyle(.secondary)
                     }
                 }
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 9) {
                     row("Size", sizeText)
-                    if items.count == 1, let f = items.first {
+                    if single, let info, let f = info.items.first {
                         if let t = f.contentType { row("Type", "\(f.kind) (\(t.identifier))") }
                         row("Location", (f.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
-                        if f.isSymlink, let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: f.url.path) {
-                            row("Link Target", dest)
-                        }
+                        if let dest = info.linkTarget { row("Link Target", dest) }
                         Divider().gridCellColumns(2)
                         row("Created", Fmt.longDate(f.created))
                         row("Modified", Fmt.longDate(f.modified))
-                        row("Accessed", Fmt.longDate((try? f.url.resourceValues(forKeys: [.contentAccessDateKey]))?.contentAccessDate))
-                        if !f.isDirectory, let app = NSWorkspace.shared.urlForApplication(toOpen: f.url) {
+                        row("Accessed", Fmt.longDate(info.accessed))
+                        if let app = info.opensWith {
                             Divider().gridCellColumns(2)
-                            row("Opens With", FileManager.default.displayName(atPath: app.path))
+                            row("Opens With", app)
                         }
-                        if let v = try? f.url.resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeAvailableCapacityForImportantUsageKey]) {
+                        if let volume = info.volume {
                             Divider().gridCellColumns(2)
-                            row("Volume", v.volumeLocalizedName ?? "—")
-                            if let free = v.volumeAvailableCapacityForImportantUsage { row("Free Space", Fmt.bytes(free)) }
+                            row("Volume", volume)
+                            if let free = info.free { row("Free Space", Fmt.bytes(free)) }
                         }
                     }
                 }
@@ -80,6 +93,7 @@ struct GeneralPane: View {
         }
         .task {
             let list = urls
+            info = await Task.detached(priority: .userInitiated) { Self.load(list) }.value
             let result = await Task.detached(priority: .userInitiated) { () -> (Int64, Int, Int) in
                 var bytes: Int64 = 0, files = 0, dirs = 0
                 for u in list {
@@ -104,6 +118,21 @@ struct GeneralPane: View {
                 sizeText = "\(Fmt.bytes(bytes)) (\(bytes.formatted()) bytes)"
             }
         }
+    }
+
+    private nonisolated static func load(_ urls: [URL]) -> Info {
+        var i = Info(items: urls.compactMap { FileItem(url: $0) })
+        guard urls.count == 1, let f = i.items.first else { return i }
+        if f.isSymlink { i.linkTarget = try? FileManager.default.destinationOfSymbolicLink(atPath: f.url.path) }
+        i.accessed = (try? f.url.resourceValues(forKeys: [.contentAccessDateKey]))?.contentAccessDate
+        if !f.isDirectory, let app = NSWorkspace.shared.urlForApplication(toOpen: f.url) {
+            i.opensWith = FileManager.default.displayName(atPath: app.path)
+        }
+        if let v = try? f.url.resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeAvailableCapacityForImportantUsageKey]) {
+            i.volume = v.volumeLocalizedName ?? "—"
+            i.free = v.volumeAvailableCapacityForImportantUsage
+        }
+        return i
     }
 
     private func row(_ label: String, _ value: String) -> some View {

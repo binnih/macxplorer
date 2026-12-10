@@ -316,10 +316,6 @@ final class IconCache {
         return image
     }
 
-    func icon(for url: URL) -> NSImage {
-        cachedIcon(for: url) ?? generic(.item)
-    }
-
     func thumbnail(for item: FileItem, size: CGFloat) async -> NSImage? {
         let key = "\(item.url.path)#\(Int(size))#\(item.modified?.timeIntervalSince1970 ?? 0)" as NSString
         if let t = thumbs.object(forKey: key) { return t }
