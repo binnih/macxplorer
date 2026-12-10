@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import CoreServices
 import UniformTypeIdentifiers
+import os
 
 // MARK: - File item
 
@@ -115,8 +116,21 @@ enum Location: Hashable, Sendable {
         case .folder(let u):
             if u.path == Location.homeURL.path { return "Home" }
             if isTrash { return "Trash" }
-            return FileManager.default.displayName(atPath: u.path)
+            return Self.displayName(u)
         }
+    }
+
+    /// Finder's name for a folder (localized names such as “Downloads”), asked once per path.
+    /// Folders on slow drives use their plain name, since asking can block while a copy is running.
+    private static let names = OSAllocatedUnfairLock(initialState: [String: String]())
+
+    static func displayName(_ u: URL) -> String {
+        let p = u.path
+        if IconCache.isSlowPath(p) { return u.lastPathComponent }
+        if let n = names.withLock({ $0[p] }) { return n }
+        let n = FileManager.default.displayName(atPath: p)
+        names.withLock { $0[p] = n }
+        return n
     }
 
     var systemImage: String {

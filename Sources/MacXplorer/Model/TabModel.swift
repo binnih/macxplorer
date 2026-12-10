@@ -573,7 +573,8 @@ final class TabModel: Identifiable {
             let urls = await providers.fileURLs()
             guard !urls.isEmpty else { return }
             if dest.path == Location.trashURL.path { trash(urls); return }
-            let move = !forceCopy && urls.allSatisfy { Loader.sameVolume($0, dest) }
+            // Asking which volume a file is on can block on a busy network drive.
+            let move = await Task.detached { !forceCopy && urls.allSatisfy { Loader.sameVolume($0, dest) } }.value
             transfer(urls, to: dest, move: move)
         }
         return true

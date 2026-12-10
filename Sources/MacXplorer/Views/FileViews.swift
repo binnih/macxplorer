@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 // MARK: - Icon
 
@@ -9,16 +10,40 @@ struct IconView: View {
     var thumbnails = false
     @State private var thumb: NSImage?
 
+    private var fallbackType: UTType {
+        item.isDirectory ? .folder : (item.contentType ?? .data)
+    }
+
     var body: some View {
-        Image(nsImage: thumb ?? IconCache.shared.icon(for: item.url))
-            .resizable()
-            .interpolation(.high)
-            .aspectRatio(contentMode: .fit)
+        FileIcon(url: item.url, fallback: fallbackType, override: thumb)
             .shadow(color: thumb != nil ? .black.opacity(0.2) : .clear, radius: 1.5, y: 0.5)
             .frame(width: size, height: size)
             .task(id: "\(item.url.path)|\(Int(size))|\(item.modified?.timeIntervalSince1970 ?? 0)|\(thumbnails)") {
                 guard thumbnails, item.wantsThumbnail, size >= 32 else { thumb = nil; return }
                 thumb = await IconCache.shared.thumbnail(for: item, size: size)
+            }
+    }
+}
+
+/// A file's icon. On slow drives a type icon shows first and the file's own icon replaces it
+/// once it has loaded off the main thread, so a busy network share can't freeze the window.
+struct FileIcon: View {
+    let url: URL
+    let fallback: UTType
+    var override: NSImage? = nil
+    @State private var loaded: NSImage?
+
+    var body: some View {
+        let cache = IconCache.shared
+        Image(nsImage: override ?? loaded ?? cache.cachedIcon(for: url) ?? cache.generic(fallback))
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: .fit)
+            .task(id: url) {
+                loaded = nil
+                guard cache.cachedIcon(for: url) == nil else { return }
+                let i = await cache.load(url)
+                if !Task.isCancelled { loaded = i }
             }
     }
 }

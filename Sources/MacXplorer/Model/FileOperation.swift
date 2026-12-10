@@ -188,6 +188,7 @@ enum TransferEngine {
 
     private static func copyTree(_ item: Item, control: OperationControl, counter: ProgressCounter) -> Outcome {
         let fm = FileManager.default
+        let local = isLocalVolume(item.target.deletingLastPathComponent())
         for entry in item.entries {
             guard control.checkpoint() else { return .cancelled }
             let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
@@ -202,7 +203,7 @@ enum TransferEngine {
                     counter.update { $0.files += 1 }
                 case .file:
                     counter.update { $0.current = s.lastPathComponent }
-                    guard try copyFile(s, d, control: control, counter: counter) else { return .cancelled }
+                    guard try copyFile(s, d, local: local, control: control, counter: counter) else { return .cancelled }
                     counter.update { $0.files += 1 }
                 }
             } catch {
@@ -214,7 +215,7 @@ enum TransferEngine {
             if case .dir = entry.kind {
                 let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
                 let d = entry.rel.isEmpty ? item.target : item.target.appendingPathComponent(entry.rel)
-                applyMetadata(from: s, to: d)
+                applyMetadata(from: s, to: d, local: local)
             }
         }
         return .done
@@ -242,7 +243,7 @@ enum TransferEngine {
     }
 
     /// Copies file data in chunks, checking for pause/stop between chunks. Returns false if cancelled.
-    private static func copyFile(_ s: URL, _ d: URL, control: OperationControl, counter: ProgressCounter) throws -> Bool {
+    private static func copyFile(_ s: URL, _ d: URL, local: Bool, control: OperationControl, counter: ProgressCounter) throws -> Bool {
         let inFD = Darwin.open(s.path, O_RDONLY)
         guard inFD >= 0 else { throw posixError() }
         defer { Darwin.close(inFD) }
@@ -250,8 +251,9 @@ enum TransferEngine {
         let outFD = Darwin.open(d.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard outFD >= 0 else { throw posixError() }
         var finished = false
+        var closed = false
         defer {
-            Darwin.close(outFD)
+            if !closed { Darwin.close(outFD) }
             if !finished { Darwin.unlink(d.path) }
         }
         let buf = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 16)
@@ -277,16 +279,88 @@ enum TransferEngine {
             if throttle > 0 { usleep(useconds_t(Double(n) / throttle * 1_000_000)) }
         }
         finished = true
-        applyMetadata(from: s, to: d)
+        if local {
+            applyMetadata(from: s, to: d, local: true)
+        } else {
+            // The share stamps the modified date and file flags when it receives the last of the data,
+            // which can be at close, so those go on after closing; the rest goes through the open files.
+            var st = stat()
+            let haveStat = fstat(inFD, &st) == 0
+            if haveStat { applyNetworkMetadata(inFD: inFD, outFD: outFD, st: st) }
+            Darwin.close(outFD)
+            closed = true
+            if haveStat {
+                _ = setAttributes(d.path, st, mode: nil)
+                let flags = st.st_flags & UInt32(UF_SETTABLE)
+                if flags != 0 { _ = chflags(d.path, flags) }
+            }
+        }
         return true
+    }
+
+    /// Whether a folder is on this Mac's own disks rather than a network share.
+    private static func isLocalVolume(_ dir: URL) -> Bool {
+        var fs = statfs()
+        guard statfs(dir.path, &fs) == 0 else { return false }
+        return fs.f_flags & UInt32(MNT_LOCAL) != 0
     }
 
     /// Copies permissions, dates, extended attributes and ACLs. Some network shares refuse part of that;
     /// then at least the permission bits are applied, and if even that fails the copy stays owner-only.
-    private static func applyMetadata(from s: URL, to d: URL) {
+    private static func applyMetadata(from s: URL, to d: URL, local: Bool) {
+        if !local {
+            applyNetworkMetadata(from: s, to: d)
+            return
+        }
         if copyfile(s.path, d.path, nil, copyfile_flags_t(COPYFILE_STAT | COPYFILE_XATTR | COPYFILE_ACL)) == 0 { return }
         var st = stat()
         if stat(s.path, &st) == 0 { _ = chmod(d.path, st.st_mode & 0o7777) }
+    }
+
+    /// The same for a network share, in as few round trips as possible: every call there waits on the
+    /// server, and `copyfile` makes about a dozen per file. Extended attributes are copied only when the
+    /// source has some; dates and permissions go in one call; owner and ACLs are left to the share.
+    private static func applyNetworkMetadata(from s: URL, to d: URL) {
+        var st = stat()
+        guard lstat(s.path, &st) == 0 else { return }
+        if listxattr(s.path, nil, 0, XATTR_NOFOLLOW) > 0 {
+            _ = copyfile(s.path, d.path, nil, copyfile_flags_t(COPYFILE_XATTR))
+        }
+        let mode = UInt32(st.st_mode & 0o7777)
+        if !setAttributes(d.path, st, mode: mode) {
+            _ = setAttributes(d.path, st, mode: nil)
+            _ = chmod(d.path, mode_t(mode))
+        }
+        // Flags such as “hidden” only when there are some; settable by the owner only.
+        let flags = st.st_flags & UInt32(UF_SETTABLE)
+        if flags != 0 { _ = chflags(d.path, flags) }
+    }
+
+    /// For a file just written: tags and permissions through the open files, which saves the server a
+    /// path lookup each. Dates and flags are set after closing.
+    private static func applyNetworkMetadata(inFD: Int32, outFD: Int32, st: stat) {
+        if flistxattr(inFD, nil, 0, 0) > 0 {
+            _ = fcopyfile(inFD, outFD, nil, copyfile_flags_t(COPYFILE_XATTR))
+        }
+        _ = fchmod(outFD, mode_t(st.st_mode & 0o7777))
+    }
+
+    /// Creation, modification and access dates, plus the permission bits if given, in one setattrlist call.
+    private static func setAttributes(_ path: String, _ st: stat, mode: UInt32?) -> Bool {
+        var list = attrlist()
+        list.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        list.commonattr = attrgroup_t(ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME)
+        if mode != nil { list.commonattr |= attrgroup_t(ATTR_CMN_ACCESSMASK) }
+        let ts = MemoryLayout<timespec>.size
+        let size = ts * 3 + (mode != nil ? 4 : 0)
+        let buf = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 8)
+        defer { buf.deallocate() }
+        // Values go in the order of their attribute bits: creation, modification, access, mode.
+        buf.storeBytes(of: st.st_birthtimespec, toByteOffset: 0, as: timespec.self)
+        buf.storeBytes(of: st.st_mtimespec, toByteOffset: ts, as: timespec.self)
+        buf.storeBytes(of: st.st_atimespec, toByteOffset: ts * 2, as: timespec.self)
+        if let mode { buf.storeBytes(of: mode, toByteOffset: ts * 3, as: UInt32.self) }
+        return setattrlist(path, &list, buf, size, UInt32(FSOPT_NOFOLLOW)) == 0
     }
 }
 
@@ -341,7 +415,7 @@ final class FileOperation: Identifiable {
         sources.count == 1 ? "“\(sources[0].lastPathComponent)”" : "\(sources.count) items"
     }
 
-    private var whereTo: String { "“\(FileManager.default.displayName(atPath: destination.path))”" }
+    private var whereTo: String { "“\(Location.displayName(destination))”" }
 
     var title: String {
         switch phase {

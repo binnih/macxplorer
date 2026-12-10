@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import AppKit
 
 struct SidebarView: View {
@@ -173,8 +174,7 @@ struct VolumeRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(nsImage: IconCache.shared.icon(for: volume.url))
-                .resizable()
+            FileIcon(url: volume.url, fallback: .volume)
                 .frame(width: 32, height: 32)
             VStack(alignment: .leading, spacing: 3) {
                 Text(volume.isRoot ? "\(volume.name) (Computer)" : volume.name).font(.body.weight(.medium))

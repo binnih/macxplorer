@@ -3,6 +3,7 @@ import AppKit
 import Observation
 import Quartz
 import QuickLookThumbnailing
+import UniformTypeIdentifiers
 
 extension Notification.Name {
     static let macxplorerLibraryChanged = Notification.Name("MacXplorerLibraryChanged")
@@ -208,12 +209,59 @@ final class IconCache {
         thumbs.countLimit = 600
     }
 
-    func icon(for url: URL) -> NSImage {
+    private let typeIcons = NSCache<NSString, NSImage>()
+    /// Reading a file's own icon touches the disk. On a network or external drive that can take
+    /// seconds while a copy is using the connection, so those icons load on these threads instead.
+    private nonisolated static let loader: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "MacXplorer.icons"
+        q.maxConcurrentOperationCount = 4
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+
+    /// Folders that can be slow to answer: other volumes, network mounts and cloud storage.
+    nonisolated static func isSlowPath(_ path: String) -> Bool {
+        path.hasPrefix("/Volumes/") || path.hasPrefix("/Network/") || path.hasPrefix("/net/")
+            || path.contains("/Library/CloudStorage/") || path.contains("/Library/Mobile Documents/")
+    }
+
+    /// The icon already known for `url`, or for a local file the real icon now.
+    /// For a slow location this returns nil without touching the disk; use `generic` and `load`.
+    func cachedIcon(for url: URL) -> NSImage? {
         let key = url.path as NSString
         if let i = icons.object(forKey: key) { return i }
+        guard !Self.isSlowPath(url.path) else { return nil }
         let i = NSWorkspace.shared.icon(forFile: url.path)
         icons.setObject(i, forKey: key)
         return i
+    }
+
+    /// A stand-in icon for a type, made without reading the file.
+    func generic(_ type: UTType) -> NSImage {
+        let key = type.identifier as NSString
+        if let i = typeIcons.object(forKey: key) { return i }
+        let i = NSWorkspace.shared.icon(for: type)
+        typeIcons.setObject(i, forKey: key)
+        return i
+    }
+
+    /// Loads the real icon off the main thread.
+    func load(_ url: URL) async -> NSImage? {
+        let key = url.path as NSString
+        if let i = icons.object(forKey: key) { return i }
+        let path = url.path
+        let box: IconBox? = await withCheckedContinuation { cont in
+            let op = BlockOperation { cont.resume(returning: IconBox(NSWorkspace.shared.icon(forFile: path))) }
+            Self.loader.addOperation(op)
+        }
+        guard let image = box?.image else { return nil }
+        icons.setObject(image, forKey: key)
+        return image
+    }
+
+    func icon(for url: URL) -> NSImage {
+        cachedIcon(for: url) ?? generic(.item)
     }
 
     func thumbnail(for item: FileItem, size: CGFloat) async -> NSImage? {
@@ -227,6 +275,11 @@ final class IconCache {
         thumbs.setObject(img, forKey: key)
         return img
     }
+}
+
+private final class IconBox: @unchecked Sendable {
+    let image: NSImage
+    init(_ image: NSImage) { self.image = image }
 }
 
 // MARK: - Quick Look (space bar, like GNOME's Sushi previewer)
