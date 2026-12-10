@@ -31,6 +31,9 @@ final class Library {
     private(set) var sortAscending: Bool { didSet { save(sortAscending, "sortAscending") } }
     /// Sort chosen per folder (or per place, such as Recent), as "key|asc" or "key|desc".
     @ObservationIgnored private var folderSorts: [String: String] { didSet { save(folderSorts, "folderSorts") } }
+    /// List view column widths per folder (encoded table column customization), and the last one set.
+    @ObservationIgnored private var folderColumns: [String: Data] { didSet { save(folderColumns, "folderColumns") } }
+    @ObservationIgnored private var lastColumns: Data? { didSet { if let lastColumns { save(lastColumns, "lastColumns") } } }
 
     static let gridSizes: [CGFloat] = [48, 64, 96, 128, 192]
     static let listSizes: [CGFloat] = [16, 24, 32]
@@ -60,6 +63,22 @@ final class Library {
         sortKey = SortKey(rawValue: d.string(forKey: "sortKey") ?? "name") ?? .name
         sortAscending = d.bool(forKey: "sortAscending")
         folderSorts = (d.dictionary(forKey: "folderSorts") as? [String: String]) ?? [:]
+        folderColumns = (d.dictionary(forKey: "folderColumns") as? [String: Data]) ?? [:]
+        lastColumns = d.data(forKey: "lastColumns")
+    }
+
+    /// Column layout for a place: its own, otherwise the last one set anywhere.
+    func columns(for place: String) -> Data? { folderColumns[place] ?? lastColumns }
+
+    func rememberColumns(_ data: Data, for place: String) {
+        guard folderColumns[place] != data else { return }
+        lastColumns = data
+        var all = folderColumns
+        all[place] = data
+        if all.count > 2000 {
+            all = all.filter { !$0.key.hasPrefix("/") || IconCache.isSlowPath($0.key) || FileManager.default.fileExists(atPath: $0.key) }
+        }
+        folderColumns = all
     }
 
     /// The sort for a place: its own if one was chosen there, otherwise the last one chosen.

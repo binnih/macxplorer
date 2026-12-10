@@ -58,7 +58,7 @@ final class TabModel: Identifiable {
     // MARK: Sort memory
 
     /// What the sort is remembered under: the folder's path, or the place's name (Recent, Starred…).
-    private var sortPlace: String { location.folderURL?.standardizedFileURL.path ?? location.title }
+    var sortPlace: String { location.folderURL?.standardizedFileURL.path ?? location.title }
 
     private func loadSort() {
         let (key, asc) = Library.shared.sort(for: sortPlace)

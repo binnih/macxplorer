@@ -235,30 +235,38 @@ struct GridCell: View {
 
 struct ListContent: View {
     @Bindable var tab: TabModel
+    /// Column widths; each folder keeps its own (see `Library.columns(for:)`).
+    @State private var columns = TableColumnCustomization<FileItem>()
+    @State private var columnsPlace: String?
 
     var body: some View {
         let iconSize = Library.shared.listIconSize
-        Table(of: FileItem.self, selection: $tab.selection, sortOrder: sortOrder) {
+        Table(of: FileItem.self, selection: $tab.selection, sortOrder: sortOrder, columnCustomization: $columns) {
             TableColumn("Name", value: \FileItem.name) { item in
                 NameCell(item: item, tab: tab, iconSize: iconSize)
             }
             .width(min: 180, ideal: 340)
+            .customizationID("name")
             TableColumn("Size", value: \FileItem.sortSize) { item in
                 Text(item.sizeDescription).foregroundStyle(.secondary).monospacedDigit()
             }
             .width(min: 60, ideal: 90, max: 160)
+            .customizationID("size")
             TableColumn("Type", value: \FileItem.kind) { item in
                 Text(item.kind).foregroundStyle(.secondary).lineLimit(1)
             }
             .width(min: 80, ideal: 150)
+            .customizationID("type")
             TableColumn("Modified", value: \FileItem.sortDate) { item in
                 Text(Fmt.date(item.modified)).foregroundStyle(.secondary).monospacedDigit()
             }
             .width(min: 80, ideal: 130)
+            .customizationID("modified")
             TableColumn("") { item in
                 StarToggle(url: item.url)
             }
             .width(26)
+            .customizationID("star")
         } rows: {
             ForEach(tab.displayedItems) { item in
                 TableRow(item)
@@ -274,6 +282,27 @@ struct ListContent: View {
         } primaryAction: { urls in
             tab.open(tab.items(for: urls))
         }
+        .onAppear { loadColumns() }
+        .onChange(of: tab.sortPlace) { loadColumns() }
+        .onChange(of: columns) {
+            // Only save changes made in this folder, not the switch to another folder's layout.
+            guard let place = columnsPlace, place == tab.sortPlace,
+                  let data = try? JSONEncoder().encode(columns) else { return }
+            Library.shared.rememberColumns(data, for: place)
+        }
+    }
+
+    private func loadColumns() {
+        let place = tab.sortPlace
+        columnsPlace = nil
+        if let data = Library.shared.columns(for: place),
+           let saved = try? JSONDecoder().decode(TableColumnCustomization<FileItem>.self, from: data) {
+            columns = saved
+        } else {
+            columns = TableColumnCustomization<FileItem>()
+        }
+        // Start saving once the loaded layout has been applied.
+        DispatchQueue.main.async { columnsPlace = place }
     }
 
     private var sortOrder: Binding<[KeyPathComparator<FileItem>]> {
