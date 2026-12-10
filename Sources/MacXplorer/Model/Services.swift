@@ -26,6 +26,11 @@ final class Library {
     var defaultViewMode: ViewMode { didSet { save(defaultViewMode.rawValue, "viewMode") } }
     var gridZoom: Int { didSet { save(gridZoom, "gridZoom") } }
     var listZoom: Int { didSet { save(listZoom, "listZoom") } }
+    /// The last sort chosen anywhere: used for folders that have no sort of their own yet.
+    private(set) var sortKey: SortKey { didSet { save(sortKey.rawValue, "sortKey") } }
+    private(set) var sortAscending: Bool { didSet { save(sortAscending, "sortAscending") } }
+    /// Sort chosen per folder (or per place, such as Recent), as "key|asc" or "key|desc".
+    @ObservationIgnored private var folderSorts: [String: String] { didSet { save(folderSorts, "folderSorts") } }
 
     static let gridSizes: [CGFloat] = [48, 64, 96, 128, 192]
     static let listSizes: [CGFloat] = [16, 24, 32]
@@ -39,6 +44,7 @@ final class Library {
             "foldersFirst": true, "showThumbnails": true, "countFolderItems": true,
             "gridZoom": 1, "listZoom": 0, "viewMode": "grid",
             "showDeletePermanently": true, "showMakeLink": false, "showHidden": false,
+            "sortKey": "name", "sortAscending": true,
         ])
         starred = Set(d.stringArray(forKey: "starred") ?? [])
         bookmarks = d.stringArray(forKey: "bookmarks") ?? []
@@ -51,6 +57,31 @@ final class Library {
         defaultViewMode = ViewMode(rawValue: d.string(forKey: "viewMode") ?? "grid") ?? .grid
         gridZoom = d.integer(forKey: "gridZoom")
         listZoom = d.integer(forKey: "listZoom")
+        sortKey = SortKey(rawValue: d.string(forKey: "sortKey") ?? "name") ?? .name
+        sortAscending = d.bool(forKey: "sortAscending")
+        folderSorts = (d.dictionary(forKey: "folderSorts") as? [String: String]) ?? [:]
+    }
+
+    /// The sort for a place: its own if one was chosen there, otherwise the last one chosen.
+    func sort(for place: String) -> (SortKey, Bool) {
+        if let v = folderSorts[place] {
+            let parts = v.split(separator: "|")
+            if parts.count == 2, let key = SortKey(rawValue: String(parts[0])) { return (key, parts[1] == "asc") }
+        }
+        return (sortKey, sortAscending)
+    }
+
+    func rememberSort(_ key: SortKey, ascending: Bool, for place: String) {
+        sortKey = key
+        sortAscending = ascending
+        var all = folderSorts
+        all[place] = "\(key.rawValue)|\(ascending ? "asc" : "desc")"
+        // Now and then forget local folders that no longer exist. Folders on other drives are kept
+        // (the drive may just be unplugged), and checking them could block on a slow share.
+        if all.count > 2000 {
+            all = all.filter { !$0.key.hasPrefix("/") || IconCache.isSlowPath($0.key) || FileManager.default.fileExists(atPath: $0.key) }
+        }
+        folderSorts = all
     }
 
     /// One-time import of stars, bookmarks and preferences saved when the app was called Macmap.

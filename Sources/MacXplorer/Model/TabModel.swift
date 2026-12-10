@@ -23,8 +23,9 @@ final class TabModel: Identifiable {
     var cursor: URL?
 
     var viewMode: ViewMode
-    var sortKey: SortKey = .name { didSet { rebuild() } }
-    var sortAscending = true { didSet { rebuild() } }
+    var sortKey: SortKey = .name { didSet { sortChanged() } }
+    var sortAscending = true { didSet { sortChanged() } }
+    @ObservationIgnored private var loadingSort = false
 
     var searchActive = false
     var searchText = "" { didSet { if oldValue != searchText { runSearch() } } }
@@ -51,6 +52,26 @@ final class TabModel: Identifiable {
         self.window = window
         self.viewMode = Library.shared.defaultViewMode
         self.pathTrail = location.folderURL
+        loadSort()
+    }
+
+    // MARK: Sort memory
+
+    /// What the sort is remembered under: the folder's path, or the place's name (Recent, Starred…).
+    private var sortPlace: String { location.folderURL?.standardizedFileURL.path ?? location.title }
+
+    private func loadSort() {
+        let (key, asc) = Library.shared.sort(for: sortPlace)
+        loadingSort = true
+        if sortKey != key { sortKey = key }
+        if sortAscending != asc { sortAscending = asc }
+        loadingSort = false
+    }
+
+    private func sortChanged() {
+        guard !loadingSort else { return }
+        Library.shared.rememberSort(sortKey, ascending: sortAscending, for: sortPlace)
+        rebuild()
     }
 
     // MARK: Lifecycle
@@ -160,6 +181,7 @@ final class TabModel: Identifiable {
 
     private func navigate(to loc: Location, select: [URL]) {
         location = loc
+        loadSort()
         if let url = loc.folderURL {
             if let t = pathTrail, FileNaming.isAncestor(url.path, of: t.path) {
                 // keep the deeper trail
