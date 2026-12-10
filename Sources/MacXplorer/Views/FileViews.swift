@@ -65,6 +65,34 @@ struct FolderDrop: ViewModifier {
 
 // MARK: - Grid view
 
+/// Dragging a selected item drags the whole selection, like the list view. Needs macOS 26;
+/// on older systems a drag carries only the item under the mouse.
+struct GridDragContainer: ViewModifier {
+    let tab: TabModel
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            content
+                .dragContainer(for: URL.self, itemID: \.self) { ids in ids }
+                .dragContainerSelection(Array(tab.selection))
+        } else {
+            content
+        }
+    }
+}
+
+struct GridCellDrag: ViewModifier {
+    let url: URL
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            content.draggable(containerItemID: url)
+        } else {
+            content.onDrag { NSItemProvider(object: url as NSURL) }
+        }
+    }
+}
+
 struct GridContent: View {
     let tab: TabModel
     @State private var band: CGRect?
@@ -96,6 +124,7 @@ struct GridContent: View {
                             }
                         }
                         .frame(width: gw)
+                        .modifier(GridDragContainer(tab: tab))
                         .padding(.vertical, pad)
                         .frame(maxWidth: .infinity, alignment: .top)
 
@@ -224,7 +253,7 @@ struct GridCell: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { tab.open([item]) }
         .simultaneousGesture(TapGesture().onEnded { tab.click(item, modifiers: NSEvent.modifierFlags) })
-        .onDrag { NSItemProvider(object: item.url as NSURL) }
+        .modifier(GridCellDrag(url: item.url))
         .modifier(FolderDrop(item: item, tab: tab, targeted: $dropTarget))
         .contextMenu { ItemMenu(items: tab.targets(for: item), tab: tab) }
         .help(item.name)

@@ -564,28 +564,25 @@ final class TabModel: Identifiable {
 
     // MARK: Transfers (copy / move, off the main thread)
 
-    func transfer(_ urls: [URL], to dest: URL, move: Bool) {
+    /// `registersUndo` is false for the undo and redo of a move, which register their own inverse right away.
+    func transfer(_ urls: [URL], to dest: URL, move: Bool, registersUndo: Bool = true) {
         let op = FileOperation(sources: urls, destination: dest, move: move)
         op.onFinish = { [weak self] op in
             // Stopping on purpose isn't an error; the panel already says what happened.
-            self?.finishTransfer(op.completed, move: move, errors: op.phase == .cancelled ? [] : op.errors, dest: dest)
+            self?.finishTransfer(op.completed, move: move, errors: op.phase == .cancelled ? [] : op.errors, dest: dest,
+                                 registersUndo: registersUndo)
         }
         op.start()
         window?.operationStarted(op)
     }
 
-    private func finishTransfer(_ pairs: [(URL, URL)], move: Bool, errors: [String], dest: URL) {
+    private func finishTransfer(_ pairs: [(URL, URL)], move: Bool, errors: [String], dest: URL, registersUndo: Bool) {
         if !pairs.isEmpty {
             if move {
                 for (a, b) in pairs { Library.shared.itemMoved(from: a, to: b) }
                 if pairs.contains(where: { FileClipboard.shared.isCut($0.0) }) { FileClipboard.shared.clearCut() }
-                // Back through the transfer engine: between drives this is a full copy, so it needs progress and Stop.
-                registerUndo("Move") { tab in
-                    for (dir, group) in Dictionary(grouping: pairs, by: { $0.0.deletingLastPathComponent().path }) {
-                        tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir), move: true)
-                    }
-                }
-            } else {
+                if registersUndo { registerMoveUndo(pairs) }
+            } else if registersUndo {
                 let created = pairs.map(\.1)
                 registerUndo("Copy") { $0.trash(created, toast: false) }
             }
@@ -593,6 +590,18 @@ final class TabModel: Identifiable {
             window?.reloadAllTabs()
         }
         if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
+    }
+
+    /// Undo of a move (`pairs` are from → to), going back through the transfer engine: between drives it is a
+    /// full copy, so it needs progress and Stop. The opposite step is registered at once, inside the undo or
+    /// redo call, so the undo manager files it as the redo (or the next undo) instead of a new step.
+    private func registerMoveUndo(_ pairs: [(URL, URL)]) {
+        registerUndo("Move") { tab in
+            for (dir, group) in Dictionary(grouping: pairs, by: { $0.0.deletingLastPathComponent().path }) {
+                tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir), move: true, registersUndo: false)
+            }
+            tab.registerMoveUndo(pairs.map { ($0.1, $0.0) })
+        }
     }
 
     func handleDrop(_ providers: [NSItemProvider], into dest: URL) -> Bool {
@@ -668,7 +677,15 @@ final class TabModel: Identifiable {
             reload()
             return
         }
-        deletePermanently(contents)
+        // Items trashed on other drives sit in that drive's own trash. Listed off the main thread,
+        // since a network drive can be slow to answer.
+        let others = Volumes.shared.list.filter { !$0.isRoot }.map { $0.url.appendingPathComponent(".Trashes/\(getuid())") }
+        Task {
+            let more = await Task.detached {
+                others.flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
+            }.value
+            deletePermanently(contents + more)
+        }
     }
 
     // MARK: Create / rename

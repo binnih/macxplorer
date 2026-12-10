@@ -164,14 +164,26 @@ final class Volumes {
         }
     }
 
+    @ObservationIgnored private var generation = 0
+
+    /// Off the main thread: a network share that stopped answering can block the size lookup until it times out.
     func refresh() {
+        generation += 1
+        let gen = generation
+        Task {
+            let list = await Task.detached(priority: .userInitiated) { Self.load() }.value
+            if gen == generation { self.list = list }   // a newer refresh may have finished first
+        }
+    }
+
+    private nonisolated static func load() -> [Volume] {
         let keys: [URLResourceKey] = [
             .volumeNameKey, .volumeLocalizedNameKey, .volumeIsEjectableKey, .volumeIsRemovableKey,
             .volumeIsInternalKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
             .volumeAvailableCapacityForImportantUsageKey, .volumeIsBrowsableKey,
         ]
         let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
-        list = urls.compactMap { u in
+        return urls.compactMap { u in
             guard let v = try? u.resourceValues(forKeys: Set(keys)), v.volumeIsBrowsable ?? true else { return nil }
             let isRoot = u.path == "/"
             let avail = max(v.volumeAvailableCapacityForImportantUsage ?? 0, Int64(v.volumeAvailableCapacity ?? 0))

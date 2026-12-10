@@ -201,9 +201,9 @@ enum TransferEngine {
                 case .link(let dest):
                     try fm.createSymbolicLink(atPath: d.path, withDestinationPath: dest)
                     counter.update { $0.files += 1 }
-                case .file:
+                case .file(let size):
                     counter.update { $0.current = s.lastPathComponent }
-                    guard try copyFile(s, d, local: local, control: control, counter: counter) else { return .cancelled }
+                    guard try copyFile(s, d, size: size, local: local, control: control, counter: counter) else { return .cancelled }
                     counter.update { $0.files += 1 }
                 }
             } catch {
@@ -243,7 +243,14 @@ enum TransferEngine {
     }
 
     /// Copies file data in chunks, checking for pause/stop between chunks. Returns false if cancelled.
-    private static func copyFile(_ s: URL, _ d: URL, local: Bool, control: OperationControl, counter: ProgressCounter) throws -> Bool {
+    private static func copyFile(_ s: URL, _ d: URL, size: Int64, local: Bool,
+                                 control: OperationControl, counter: ProgressCounter) throws -> Bool {
+        // On the same APFS disk, a clone is instant, takes no extra space and keeps metadata, like Finder's copies.
+        // Between disks it fails (EXDEV) and the data is copied below.
+        if local && clonefile(s.path, d.path, UInt32(CLONE_NOFOLLOW)) == 0 {
+            counter.update { $0.bytes += size }
+            return true
+        }
         let inFD = Darwin.open(s.path, O_RDONLY)
         guard inFD >= 0 else { throw posixError() }
         defer { Darwin.close(inFD) }

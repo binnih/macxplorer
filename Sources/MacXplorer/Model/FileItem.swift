@@ -78,6 +78,8 @@ struct FileItem: Identifiable, Hashable, Sendable {
     }
 
     var isArchive: Bool {
+        // macOS counts .dmg as an archive, but disk images are mounted, not extracted (tar can't read them).
+        if contentType?.conforms(to: .diskImage) == true { return false }
         if contentType?.conforms(to: .archive) == true { return true }
         return ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "tbz", "txz"].contains(url.pathExtension.lowercased())
     }

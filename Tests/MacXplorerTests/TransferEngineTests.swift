@@ -60,6 +60,32 @@ import Testing
         #expect(try String(contentsOf: dest.appendingPathComponent("src/sub/a.txt"), encoding: .utf8) == "hello")
     }
 
+    /// A move to another drive copies the data in chunks, then deletes the original: the path that can lose data.
+    /// A small disk image stands in for the other drive.
+    @Test func moveBetweenDrivesCopiesThenRemovesSource() throws {
+        defer { try? fm.removeItem(at: root) }
+        let image = root.appendingPathComponent("drive.dmg")
+        let mount = root.appendingPathComponent("drive")
+        let made = Shell.run("/usr/bin/hdiutil", ["create", "-size", "20m", "-fs", "APFS", "-volname", "MXTest", image.path])
+        try #require(made.status == 0, "hdiutil create: \(made.output)")
+        let attached = Shell.run("/usr/bin/hdiutil", ["attach", image.path, "-mountpoint", mount.path, "-nobrowse"])
+        try #require(attached.status == 0, "hdiutil attach: \(attached.output)")
+        defer { _ = Shell.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
+        #expect(!Loader.sameVolume(src, mount))
+
+        // Larger than one 1 MB chunk, so the copy loop runs more than once.
+        let big = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0) })
+        try big.write(to: src.appendingPathComponent("big.bin"))
+
+        let r = run([src], to: mount, move: true)
+        #expect(r.errors.isEmpty)
+        let out = mount.appendingPathComponent("src")
+        #expect(try Data(contentsOf: out.appendingPathComponent("big.bin")) == big)
+        #expect(try String(contentsOf: out.appendingPathComponent("sub/a.txt"), encoding: .utf8) == "hello")
+        #expect(try fm.destinationOfSymbolicLink(atPath: out.appendingPathComponent("link").path) == "sub/a.txt")
+        #expect(!fm.fileExists(atPath: src.path))
+    }
+
     /// Extract of a lone "x.gz" decompresses through gzip into a file.
     @Test func gzipToFile() throws {
         defer { try? fm.removeItem(at: root) }
