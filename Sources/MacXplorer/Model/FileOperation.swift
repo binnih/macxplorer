@@ -278,8 +278,9 @@ enum TransferEngine {
             counter.update { $0.bytes += Int64(n) }
             if throttle > 0 { usleep(useconds_t(Double(n) / throttle * 1_000_000)) }
         }
-        finished = true
         if local {
+            try closeChecked(outFD, &closed)
+            finished = true
             applyMetadata(from: s, to: d, local: true)
         } else {
             // The share stamps the modified date and file flags when it receives the last of the data,
@@ -287,8 +288,8 @@ enum TransferEngine {
             var st = stat()
             let haveStat = fstat(inFD, &st) == 0
             if haveStat { applyNetworkMetadata(inFD: inFD, outFD: outFD, st: st) }
-            Darwin.close(outFD)
-            closed = true
+            try closeChecked(outFD, &closed)
+            finished = true
             if haveStat {
                 _ = setAttributes(d.path, st, mode: nil)
                 let flags = st.st_flags & UInt32(UF_SETTABLE)
@@ -296,6 +297,13 @@ enum TransferEngine {
             }
         }
         return true
+    }
+
+    /// Network file systems can report a failed write (disk full, lost connection) only at close.
+    /// The descriptor is gone either way, so it is marked closed before checking.
+    private static func closeChecked(_ fd: Int32, _ closed: inout Bool) throws {
+        closed = true
+        if Darwin.close(fd) != 0 { throw posixError() }
     }
 
     /// Whether a folder is on this Mac's own disks rather than a network share.

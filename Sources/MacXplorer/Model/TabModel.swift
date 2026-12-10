@@ -751,6 +751,11 @@ final class TabModel: Identifiable {
     func compress(_ urls: [URL]) {
         guard let first = urls.first else { return }
         let dir = first.deletingLastPathComponent()
+        // zip runs inside `dir` with bare names, so items from other folders would be missed or swapped.
+        guard urls.allSatisfy({ $0.deletingLastPathComponent().path == dir.path }) else {
+            window?.showError("Compress items from one folder at a time.")
+            return
+        }
         var isDir: ObjCBool = false
         FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir)
         let base = urls.count == 1 ? (isDir.boolValue ? first.lastPathComponent : first.deletingPathExtension().lastPathComponent) : "Archive"
