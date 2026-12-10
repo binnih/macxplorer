@@ -559,8 +559,7 @@ final class TabModel: Identifiable {
         guard let dest = dest ?? location.folderURL else { return }
         let (urls, cut) = FileClipboard.shared.read()
         guard !urls.isEmpty else { return }
-        transfer(urls, to: dest, move: cut)
-        if cut { FileClipboard.shared.clearCut() }
+        transfer(urls, to: dest, move: cut)   // the cut is cleared in finishTransfer, once something moved
     }
 
     // MARK: Transfers (copy / move, off the main thread)
@@ -579,6 +578,7 @@ final class TabModel: Identifiable {
         if !pairs.isEmpty {
             if move {
                 for (a, b) in pairs { Library.shared.itemMoved(from: a, to: b) }
+                if pairs.contains(where: { FileClipboard.shared.isCut($0.0) }) { FileClipboard.shared.clearCut() }
                 // Back through the transfer engine: between drives this is a full copy, so it needs progress and Stop.
                 registerUndo("Move") { tab in
                     for (dir, group) in Dictionary(grouping: pairs, by: { $0.0.deletingLastPathComponent().path }) {

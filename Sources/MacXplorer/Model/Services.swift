@@ -42,7 +42,6 @@ final class Library {
 
     private init() {
         let d = UserDefaults.standard
-        Self.importOldSettings(d)
         d.register(defaults: [
             "foldersFirst": true, "showThumbnails": true, "countFolderItems": true,
             "gridZoom": 1, "listZoom": 0, "viewMode": "grid",
@@ -75,10 +74,7 @@ final class Library {
         lastColumns = data
         var all = folderColumns
         all[place] = data
-        if all.count > 2000 {
-            all = all.filter { !$0.key.hasPrefix("/") || IconCache.isSlowPath($0.key) || FileManager.default.fileExists(atPath: $0.key) }
-        }
-        folderColumns = all
+        folderColumns = Self.pruned(all)
     }
 
     /// The sort for a place: its own if one was chosen there, otherwise the last one chosen.
@@ -95,25 +91,14 @@ final class Library {
         sortAscending = ascending
         var all = folderSorts
         all[place] = "\(key.rawValue)|\(ascending ? "asc" : "desc")"
-        // Now and then forget local folders that no longer exist. Folders on other drives are kept
-        // (the drive may just be unplugged), and checking them could block on a slow share.
-        if all.count > 2000 {
-            all = all.filter { !$0.key.hasPrefix("/") || IconCache.isSlowPath($0.key) || FileManager.default.fileExists(atPath: $0.key) }
-        }
-        folderSorts = all
+        folderSorts = Self.pruned(all)
     }
 
-    /// One-time import of stars, bookmarks and preferences saved when the app was called Macmap.
-    private static func importOldSettings(_ d: UserDefaults) {
-        let flag = "importedMacmapSettings"
-        guard !d.bool(forKey: flag) else { return }
-        d.set(true, forKey: flag)
-        guard let old = d.persistentDomain(forName: "local.macmap.Macmap") else { return }
-        let keys = ["starred", "bookmarks", "showHidden", "foldersFirst", "showThumbnails", "countFolderItems",
-                    "showDeletePermanently", "showMakeLink", "viewMode", "gridZoom", "listZoom"]
-        for key in keys where d.object(forKey: key) == nil {
-            if let value = old[key] { d.set(value, forKey: key) }
-        }
+    /// Past 2000 entries, forget local folders that no longer exist. Folders on other drives are kept
+    /// (the drive may just be unplugged), and checking them could block on a slow share.
+    private static func pruned<V>(_ all: [String: V]) -> [String: V] {
+        guard all.count > 2000 else { return all }
+        return all.filter { !$0.key.hasPrefix("/") || IconCache.isSlowPath($0.key) || FileManager.default.fileExists(atPath: $0.key) }
     }
 
     private func save(_ value: Any, _ key: String) { UserDefaults.standard.set(value, forKey: key) }
