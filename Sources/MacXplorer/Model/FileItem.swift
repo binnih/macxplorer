@@ -275,13 +275,23 @@ enum FileNaming {
 enum Shell {
     struct Result { let status: Int32; let output: String }
 
-    static func run(_ path: String, _ args: [String], cwd: URL? = nil) -> Result {
+    /// With `stdout`, the program's output is written to that new file and only its errors are returned.
+    static func run(_ path: String, _ args: [String], cwd: URL? = nil, stdout file: URL? = nil) -> Result {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
         if let cwd { p.currentDirectoryURL = cwd }
         let pipe = Pipe()
-        p.standardOutput = pipe
+        var out: FileHandle?
+        if let file {
+            guard FileManager.default.createFile(atPath: file.path, contents: nil),
+                  let h = try? FileHandle(forWritingTo: file) else {
+                return Result(status: -1, output: "Couldn’t create “\(file.lastPathComponent)”.")
+            }
+            out = h
+        }
+        defer { try? out?.close() }
+        p.standardOutput = out ?? pipe
         p.standardError = pipe
         do { try p.run() } catch { return Result(status: -1, output: error.localizedDescription) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()

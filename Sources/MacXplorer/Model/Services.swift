@@ -15,7 +15,7 @@ extension Notification.Name {
 final class Library {
     static let shared = Library()
 
-    var starred: Set<String> { didSet { save(Array(starred), "starred"); changed(reload: true) } }
+    var starred: Set<String> { didSet { save(Array(starred), "starred"); changed(reloadStarred: true) } }
     var bookmarks: [String] { didSet { save(bookmarks, "bookmarks") } }
     var showHidden: Bool { didSet { save(showHidden, "showHidden"); changed() } }
     var foldersFirst: Bool { didSet { save(foldersFirst, "foldersFirst"); changed() } }
@@ -117,8 +117,10 @@ final class Library {
     }
 
     private func save(_ value: Any, _ key: String) { UserDefaults.standard.set(value, forKey: key) }
-    private func changed(reload: Bool = false) {
-        NotificationCenter.default.post(name: .macxplorerLibraryChanged, object: nil, userInfo: ["reload": reload])
+    /// `reload` re-lists every tab; `reloadStarred` only tabs showing Starred.
+    private func changed(reload: Bool = false, reloadStarred: Bool = false) {
+        NotificationCenter.default.post(name: .macxplorerLibraryChanged, object: nil,
+                                        userInfo: ["reload": reload, "reloadStarred": reloadStarred])
     }
 
     func isStarred(_ url: URL) -> Bool { starred.contains(url.path) }
@@ -134,10 +136,17 @@ final class Library {
         if let i = bookmarks.firstIndex(of: url.path) { bookmarks.remove(at: i) } else { bookmarks.append(url.path) }
     }
 
-    /// Keep starred/bookmarked paths valid after a rename or move.
+    /// Keep starred/bookmarked paths valid after a rename or move, including items inside a moved folder.
     func itemMoved(from: URL, to: URL) {
-        if starred.contains(from.path) { starred.remove(from.path); starred.insert(to.path) }
-        if let i = bookmarks.firstIndex(of: from.path) { bookmarks[i] = to.path }
+        let prefix = from.path + "/"
+        func moved(_ p: String) -> String {
+            if p == from.path { return to.path }
+            return p.hasPrefix(prefix) ? to.path + "/" + p.dropFirst(prefix.count) : p
+        }
+        let s = Set(starred.map(moved))
+        if s != starred { starred = s }
+        let b = bookmarks.map(moved)
+        if b != bookmarks { bookmarks = b }
     }
 }
 

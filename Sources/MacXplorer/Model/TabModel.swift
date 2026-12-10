@@ -80,10 +80,11 @@ final class TabModel: Identifiable {
         guard !started else { return }
         started = true
         observer = NotificationCenter.default.addObserver(forName: .macxplorerLibraryChanged, object: nil, queue: .main) { [weak self] note in
-            let reload = (note.userInfo?["reload"] as? Bool) ?? false
+            let all = (note.userInfo?["reload"] as? Bool) ?? false
+            let starred = (note.userInfo?["reloadStarred"] as? Bool) ?? false
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if reload && (self.location == .starred || Library.shared.countFolderItems) { self.reload() } else { self.rebuild() }
+                if all || (starred && self.location == .starred) { self.reload() } else { self.rebuild() }
             }
         }
         watch()
@@ -578,7 +579,12 @@ final class TabModel: Identifiable {
         if !pairs.isEmpty {
             if move {
                 for (a, b) in pairs { Library.shared.itemMoved(from: a, to: b) }
-                registerUndo("Move") { $0.performMoves(pairs.map { ($0.1, $0.0) }, name: "Move") }
+                // Back through the transfer engine: between drives this is a full copy, so it needs progress and Stop.
+                registerUndo("Move") { tab in
+                    for (dir, group) in Dictionary(grouping: pairs, by: { $0.0.deletingLastPathComponent().path }) {
+                        tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir), move: true)
+                    }
+                }
             } else {
                 let created = pairs.map(\.1)
                 registerUndo("Copy") { $0.trash(created, toast: false) }
@@ -801,14 +807,22 @@ final class TabModel: Identifiable {
         var base = url
         let known: Set<String> = ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "tbz", "txz"]
         while known.contains(base.pathExtension.lowercased()) { base = base.deletingPathExtension() }
-        let out = FileNaming.unique(dir.appendingPathComponent(base.lastPathComponent), isDirectory: true, copy: false)
+        // A lone compressed file ("log.txt.gz", not ".tar.gz") holds one file, not a folder; tar can't read it.
+        let single = ["gz", "bz2", "xz"].contains(url.pathExtension.lowercased())
+            && url.deletingPathExtension().pathExtension.lowercased() != "tar"
+        let out = single
+            ? FileNaming.unique(url.deletingPathExtension(), isDirectory: false, copy: false)
+            : FileNaming.unique(dir.appendingPathComponent(base.lastPathComponent), isDirectory: true, copy: false)
         Operations.shared.running += 1
         Task.detached { [weak self] in
-            try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
             let r: Shell.Result
-            if url.pathExtension.lowercased() == "zip" {
+            if single {
+                r = Shell.run("/usr/bin/gzip", ["-dc", url.path], stdout: out)   // macOS gzip also reads bzip2 and xz
+            } else if url.pathExtension.lowercased() == "zip" {
+                try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
                 r = Shell.run("/usr/bin/ditto", ["-x", "-k", url.path, out.path])
             } else {
+                try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
                 r = Shell.run("/usr/bin/tar", ["-xf", url.path, "-C", out.path])
             }
             if r.status != 0 { try? FileManager.default.removeItem(at: out) }

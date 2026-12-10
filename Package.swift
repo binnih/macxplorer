@@ -9,6 +9,12 @@ let package = Package(
             name: "MacXplorer",
             path: "Sources/MacXplorer",
             swiftSettings: [.swiftLanguageMode(.v5)]
-        )
+        ),
+        .testTarget(
+            name: "MacXplorerTests",
+            dependencies: ["MacXplorer"],
+            path: "Tests/MacXplorerTests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 )
