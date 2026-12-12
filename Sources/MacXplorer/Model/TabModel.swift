@@ -145,13 +145,14 @@ final class TabModel: Identifiable {
 
     // MARK: Navigation
 
-    func go(to loc: Location, select: [URL] = []) {
+    func go(to loc: Location, select: [URL] = [], mount: Bool = true) {
         if loc == location {
             if !select.isEmpty { applySelection(Set(select.map(\.path))) }
             return
         }
-        if let url = loc.folderURL,
-           Volumes.shared.mountIfNeeded(url, done: { [weak self] in self?.go(to: .folder($0), select: select) }) { return }
+        // After a mount, go straight there: mounting again could loop forever if the folder still isn't there.
+        if mount, let url = loc.folderURL,
+           Volumes.shared.mountIfNeeded(url, done: { [weak self] in self?.go(to: .folder($0), select: select, mount: false) }) { return }
         backStack.append(location)
         forwardStack.removeAll()
         navigate(to: loc, select: select)

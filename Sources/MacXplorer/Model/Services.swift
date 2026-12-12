@@ -201,6 +201,7 @@ final class Volumes {
     }
 
     private nonisolated static let sourcesKey = "volumeMountSources"
+    @ObservationIgnored private var mounting: Set<String> = []
 
     /// If `url` is inside a volume under /Volumes that isn't mounted, mounts it (asking for the server address if it
     /// was never seen mounted) and calls `done` with `url` on the new mount point. Returns false when there is nothing to mount.
@@ -211,10 +212,13 @@ final class Volumes {
         // The list loads in the background, so also check the disk before deciding it's unmounted.
         guard !list.contains(where: { $0.url.path == mountPoint }),
               !FileManager.default.fileExists(atPath: mountPoint) else { return false }
+        guard !mounting.contains(mountPoint) else { return true }   // a second click while the first mount runs
         guard let source = (UserDefaults.standard.dictionary(forKey: Self.sourcesKey) as? [String: String])?[mountPoint]
                 ?? askServer(for: parts[2]) else { return true }
+        mounting.insert(mountPoint)
         Task {
             let result = await Task.detached(priority: .userInitiated) { Self.mount(source, at: mountPoint) }.value
+            mounting.remove(mountPoint)
             switch result {
             case .success(let path):
                 done(parts.dropFirst(3).reduce(URL(fileURLWithPath: path, isDirectory: true)) { $0.appendingPathComponent($1) })
@@ -250,7 +254,8 @@ final class Volumes {
 
     /// Network shares go through NetFS (which asks for a password if the keychain has none); local disks through diskutil.
     private nonisolated static func mount(_ source: String, at mountPoint: String) -> Result<String, MountError> {
-        if source.contains("://"), let u = URL(string: source) {
+        if source.contains("://") {
+            guard let u = URL(string: source) else { return .failure(MountError(text: "“\(source)” isn’t a valid server address.")) }
             var points: Unmanaged<CFArray>?
             let status = NetFSMountURLSync(u as CFURL, nil, nil, nil, nil, nil, &points)
             let mounted = (points?.takeRetainedValue() as? [String])?.first
