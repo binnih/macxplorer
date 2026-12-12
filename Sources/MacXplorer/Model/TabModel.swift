@@ -150,6 +150,8 @@ final class TabModel: Identifiable {
             if !select.isEmpty { applySelection(Set(select.map(\.path))) }
             return
         }
+        if let url = loc.folderURL,
+           Volumes.shared.mountIfNeeded(url, done: { [weak self] in self?.go(to: .folder($0), select: select) }) { return }
         backStack.append(location)
         forwardStack.removeAll()
         navigate(to: loc, select: select)

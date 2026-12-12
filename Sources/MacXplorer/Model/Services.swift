@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import NetFS
 import Observation
 import Quartz
 import QuickLookThumbnailing
@@ -181,17 +182,91 @@ final class Volumes {
             .volumeNameKey, .volumeLocalizedNameKey, .volumeIsEjectableKey, .volumeIsRemovableKey,
             .volumeIsInternalKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
             .volumeAvailableCapacityForImportantUsageKey, .volumeIsBrowsableKey,
+            .volumeURLForRemountingKey, .volumeUUIDStringKey,
         ]
         let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+        var sources = UserDefaults.standard.dictionary(forKey: sourcesKey) as? [String: String] ?? [:]
+        defer { UserDefaults.standard.set(sources, forKey: sourcesKey) }
         return urls.compactMap { u in
             guard let v = try? u.resourceValues(forKeys: Set(keys)), v.volumeIsBrowsable ?? true else { return nil }
             let isRoot = u.path == "/"
+            // Remember how to mount it again, so bookmarks into it still work after it's unmounted.
+            if !isRoot, let src = v.volumeURLForRemounting?.absoluteString ?? v.volumeUUIDString { sources[u.path] = src }
             let avail = max(v.volumeAvailableCapacityForImportantUsage ?? 0, Int64(v.volumeAvailableCapacity ?? 0))
             let ejectable = !isRoot && ((v.volumeIsEjectable ?? false) || (v.volumeIsRemovable ?? false) || !(v.volumeIsInternal ?? true))
             return Volume(url: u, name: v.volumeLocalizedName ?? v.volumeName ?? u.lastPathComponent,
                           isRoot: isRoot, ejectable: ejectable,
                           total: Int64(v.volumeTotalCapacity ?? 0), available: avail)
         }
+    }
+
+    private nonisolated static let sourcesKey = "volumeMountSources"
+
+    /// If `url` is inside a volume under /Volumes that isn't mounted, mounts it (asking for the server address if it
+    /// was never seen mounted) and calls `done` with `url` on the new mount point. Returns false when there is nothing to mount.
+    func mountIfNeeded(_ url: URL, done: @escaping (URL) -> Void) -> Bool {
+        let parts = url.pathComponents   // ["/", "Volumes", name, ...]
+        guard parts.count >= 3, parts[1] == "Volumes" else { return false }
+        let mountPoint = "/Volumes/" + parts[2]
+        // The list loads in the background, so also check the disk before deciding it's unmounted.
+        guard !list.contains(where: { $0.url.path == mountPoint }),
+              !FileManager.default.fileExists(atPath: mountPoint) else { return false }
+        guard let source = (UserDefaults.standard.dictionary(forKey: Self.sourcesKey) as? [String: String])?[mountPoint]
+                ?? askServer(for: parts[2]) else { return true }
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { Self.mount(source, at: mountPoint) }.value
+            switch result {
+            case .success(let path):
+                done(parts.dropFirst(3).reduce(URL(fileURLWithPath: path, isDirectory: true)) { $0.appendingPathComponent($1) })
+            case .failure(let message):
+                let a = NSAlert()
+                a.messageText = "Unable to mount “\(parts[2])”"
+                a.informativeText = message.text
+                a.runModal()
+            }
+        }
+        return true
+    }
+
+    /// A volume we have never seen mounted: ask where it lives. Once mounted, `load()` remembers it.
+    private func askServer(for name: String) -> String? {
+        let a = NSAlert()
+        a.messageText = "“\(name)” isn’t connected"
+        a.informativeText = "Enter the server address to connect to it."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.placeholderString = "smb://server/\(name)"
+        a.accessoryView = field
+        a.addButton(withTitle: "Connect")
+        a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = field
+        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        var s = field.stringValue.trimmingCharacters(in: .whitespaces)
+        if s.isEmpty { return nil }
+        if !s.contains("://") { s = "smb://" + s }
+        return s
+    }
+
+    private struct MountError: Error { let text: String }
+
+    /// Network shares go through NetFS (which asks for a password if the keychain has none); local disks through diskutil.
+    private nonisolated static func mount(_ source: String, at mountPoint: String) -> Result<String, MountError> {
+        if source.contains("://"), let u = URL(string: source) {
+            var points: Unmanaged<CFArray>?
+            let status = NetFSMountURLSync(u as CFURL, nil, nil, nil, nil, nil, &points)
+            let mounted = (points?.takeRetainedValue() as? [String])?.first
+            if status == 0 || status == EEXIST { return .success(mounted ?? mountPoint) }
+            if status == ECANCELED || status == -128 { return .failure(MountError(text: "The connection was cancelled.")) }
+            return .failure(MountError(text: "Couldn’t connect to \(u.host ?? source) (error \(status)). The server may be offline or out of reach."))
+        }
+        let r = Shell.run("/usr/sbin/diskutil", ["mount", source])
+        guard r.status == 0 else {
+            return .failure(MountError(text: r.output.isEmpty ? "The disk isn’t connected." : r.output))
+        }
+        // The disk may come back under a different name; find it by its UUID.
+        let keys: [URLResourceKey] = [.volumeUUIDStringKey]
+        let found = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [])?
+            .first { (try? $0.resourceValues(forKeys: Set(keys)))?.volumeUUIDString == source }
+        return .success(found?.path ?? mountPoint)
     }
 
     func eject(_ v: Volume) {
