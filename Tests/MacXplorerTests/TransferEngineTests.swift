@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import MacXplorer
@@ -225,6 +226,29 @@ import Testing
         try Data("n".utf8).write(to: notes)
         model.activeTab.rename(notes, to: "Notes.txt")
         #expect(try fm.contentsOfDirectory(atPath: dest.path) == ["Notes.txt"])
+    }
+
+    /// Undo pressed before Move to Trash has finished waits for it, then brings everything back. Runs on a disk
+    /// image, whose own .Trashes takes the files, so nothing lands in your real Trash.
+    @MainActor @Test func undoBeforeTrashFinishesWaitsForIt() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        let files = (1...20).map { mount.appendingPathComponent("f\($0).txt") }
+        for f in files { try Data("x".utf8).write(to: f) }
+
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(mount))
+        model.attach(window)
+        defer { model.teardown() }
+        let um = try #require(window.undoManager)
+
+        model.activeTab.trash(files)
+        um.undo()   // the trash runs on the main actor's next turn, so it can't have started yet
+        for _ in 0..<250 where Operations.shared.running > 0 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(files.allSatisfy { fm.fileExists(atPath: $0.path) })
+        #expect(model.errorMessage == nil)
     }
 
     @Test func ancestorNeedsWholeFolderName() {

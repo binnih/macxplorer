@@ -537,15 +537,18 @@ final class TabModel: Identifiable {
 
     /// Called by undo and redo. The moves run off the main thread (on a network share each one waits on the server),
     /// but the opposite step is registered at once, inside the undo or redo call, so the undo manager files it as
-    /// the redo (or the next undo) instead of a new step; it replays only what really moved.
-    func performMoves(_ pairs: [(URL, URL)], name: String) {
+    /// the redo (or the next undo) instead of a new step; it replays only what really moved. `pairs` is read once
+    /// `after` (the step being undone) has finished, so an undo pressed while that step still runs waits for it.
+    func performMoves(_ pairs: @escaping @MainActor () -> [(URL, URL)], after: Task<Void, Never>? = nil, name: String) {
         let moved = MovedPairs()
-        registerUndo(name) { $0.performMoves(moved.pairs.map { ($0.1, $0.0) }, name: name) }
+        registerUndo(name) { $0.performMoves({ moved.pairs.map { ($0.1, $0.0) } }, after: moved.task, name: name) }
         Operations.shared.running += 1
-        Task {
+        moved.task = Task {
+            await after?.value
+            let list = pairs()
             let (done, errors) = await Task.detached { () -> ([(URL, URL)], [String]) in
                 var done: [(URL, URL)] = [], errors: [String] = []
-                for (from, to) in pairs {
+                for (from, to) in list {
                     do {
                         try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
                         try FileManager.default.moveItem(at: from, to: to)
@@ -660,9 +663,9 @@ final class TabModel: Identifiable {
         }
         // Registered at once, like performMoves: undo of a copy trashes through here, and this must be its redo.
         let trashed = MovedPairs()
-        registerUndo("Move to Trash") { $0.performMoves(trashed.pairs.map { ($0.1, $0.0) }, name: "Move to Trash") }
+        registerUndo("Move to Trash") { $0.performMoves({ trashed.pairs.map { ($0.1, $0.0) } }, after: trashed.task, name: "Move to Trash") }
         Operations.shared.running += 1
-        Task {
+        trashed.task = Task {
             // Off the main thread: on a network share each item waits on the server.
             let (pairs, errors) = await Task.detached { () -> ([(URL, URL)], [String]) in
                 var pairs: [(URL, URL)] = [], errors: [String] = []
@@ -744,7 +747,7 @@ final class TabModel: Identifiable {
         do {
             try FileManager.default.moveItem(at: url, to: dest)
             Library.shared.itemMoved(from: url, to: dest)
-            registerUndo("Rename") { $0.performMoves([(dest, url)], name: "Rename") }
+            registerUndo("Rename") { $0.performMoves({ [(dest, url)] }, name: "Rename") }
             pendingSelection = [dest.path]
             reload()
         } catch {
@@ -901,4 +904,8 @@ final class TabModel: Identifiable {
 }
 
 /// Pairs (from → to) that an undo or redo of a move has finished moving so far.
-@MainActor private final class MovedPairs { var pairs: [(URL, URL)] = [] }
+/// For trash and undo moves, also their background work, which an undo of them waits for.
+@MainActor private final class MovedPairs {
+    var pairs: [(URL, URL)] = []
+    var task: Task<Void, Never>?
+}
