@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import NetFS
 import Observation
+import os
 import Quartz
 import QuickLookThumbnailing
 import UniformTypeIdentifiers
@@ -390,9 +391,16 @@ final class IconCache {
         let key = url.path as NSString
         if let i = icons.object(forKey: key) { return i }
         let path = url.path
-        let box: IconBox? = await withCheckedContinuation { cont in
-            let op = BlockOperation { cont.resume(returning: IconBox(NSWorkspace.shared.icon(forFile: path))) }
-            Self.loader.addOperation(op)
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let box: IconBox? = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                Self.loader.addOperation {
+                    // Scrolled away while waiting in line: skip the read, so icons still on screen come sooner.
+                    cont.resume(returning: cancelled.withLock { $0 } ? nil : IconBox(NSWorkspace.shared.icon(forFile: path)))
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
         }
         guard let image = box?.image else { return nil }
         icons.setObject(image, forKey: key)

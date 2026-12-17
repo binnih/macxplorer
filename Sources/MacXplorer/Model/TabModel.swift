@@ -567,13 +567,15 @@ final class TabModel: Identifiable {
 
     // MARK: Transfers (copy / move, off the main thread)
 
-    /// `registersUndo` is false for the undo and redo of a move, which register their own inverse right away.
-    func transfer(_ urls: [URL], to dest: URL, move: Bool, registersUndo: Bool = true) {
+    /// `moved` is set for the undo and redo of a move: they register their own inverse right away, so this
+    /// registers no undo step and hands them what was actually moved (names included) instead.
+    func transfer(_ urls: [URL], to dest: URL, move: Bool, moved: (@MainActor ([(URL, URL)]) -> Void)? = nil) {
         let op = FileOperation(sources: urls, destination: dest, move: move)
         op.onFinish = { [weak self] op in
+            moved?(op.completed)
             // Stopping on purpose isn't an error; the panel already says what happened.
             self?.finishTransfer(op.completed, move: move, errors: op.phase == .cancelled ? [] : op.errors, dest: dest,
-                                 registersUndo: registersUndo)
+                                 registersUndo: moved == nil)
         }
         op.start()
         window?.operationStarted(op)
@@ -584,7 +586,7 @@ final class TabModel: Identifiable {
             if move {
                 for (a, b) in pairs { Library.shared.itemMoved(from: a, to: b) }
                 if pairs.contains(where: { FileClipboard.shared.isCut($0.0) }) { FileClipboard.shared.clearCut() }
-                if registersUndo { registerMoveUndo(pairs) }
+                if registersUndo { registerMoveUndo { pairs } }
             } else if registersUndo {
                 let created = pairs.map(\.1)
                 registerUndo("Copy") { $0.trash(created, toast: false) }
@@ -595,15 +597,18 @@ final class TabModel: Identifiable {
         if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
     }
 
-    /// Undo of a move (`pairs` are from → to), going back through the transfer engine: between drives it is a
-    /// full copy, so it needs progress and Stop. The opposite step is registered at once, inside the undo or
-    /// redo call, so the undo manager files it as the redo (or the next undo) instead of a new step.
-    private func registerMoveUndo(_ pairs: [(URL, URL)]) {
+    /// Undo of a move (`moved()` gives its pairs, from → to), going back through the transfer engine: between
+    /// drives it is a full copy, so it needs progress and Stop. The opposite step is registered at once, inside
+    /// the undo or redo call, so the undo manager files it as the redo (or the next undo) instead of a new step.
+    /// It replays what this step really moved: an item whose old name was taken meanwhile comes back as
+    /// "name (2)", and the redo must move that one, not the new item now holding the old name.
+    private func registerMoveUndo(_ moved: @escaping @MainActor () -> [(URL, URL)]) {
         registerUndo("Move") { tab in
-            for (dir, group) in Dictionary(grouping: pairs, by: { $0.0.deletingLastPathComponent().path }) {
-                tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir), move: true, registersUndo: false)
+            let done = MovedPairs()   // filled in as the moves below finish
+            for (dir, group) in Dictionary(grouping: moved(), by: { $0.0.deletingLastPathComponent().path }) {
+                tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir), move: true) { done.pairs += $0 }
             }
-            tab.registerMoveUndo(pairs.map { ($0.1, $0.0) })
+            tab.registerMoveUndo { done.pairs }
         }
     }
 
@@ -867,3 +872,6 @@ final class TabModel: Identifiable {
         window?.showToast(Library.shared.isBookmarked(url) ? "“\(title)” added to bookmarks" : "“\(title)” removed from bookmarks", undo: false)
     }
 }
+
+/// Pairs (from → to) that an undo or redo of a move has finished moving so far.
+@MainActor private final class MovedPairs { var pairs: [(URL, URL)] = [] }
