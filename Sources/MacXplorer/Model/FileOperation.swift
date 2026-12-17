@@ -86,6 +86,7 @@ enum TransferEngine {
         let fm = FileManager.default
         var result = TransferResult()
         var items: [Item] = []
+        var planned = Set<String>()   // nothing is written while planning, so same-named sources would pick one name
 
         // 1. Plan: resolve target names and walk folders so we know the total size up front.
         for src in sources {
@@ -103,7 +104,8 @@ enum TransferEngine {
                 continue
             }
             let target = FileNaming.unique(dest.appendingPathComponent(src.lastPathComponent),
-                                           isDirectory: isDir.boolValue && !isLink, copy: !move)
+                                           isDirectory: isDir.boolValue && !isLink, copy: !move, taken: planned)
+            planned.insert(target.path)
             counter.update { $0.current = src.lastPathComponent }
 
             if move && Loader.sameVolume(src, dest) {

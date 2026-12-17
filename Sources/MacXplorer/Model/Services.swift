@@ -87,6 +87,9 @@ final class Library {
         return (sortKey, sortAscending)
     }
 
+    /// Whether a sort was ever chosen for this place itself.
+    func hasOwnSort(for place: String) -> Bool { folderSorts[place] != nil }
+
     func rememberSort(_ key: SortKey, ascending: Bool, for place: String) {
         sortKey = key
         sortAscending = ascending

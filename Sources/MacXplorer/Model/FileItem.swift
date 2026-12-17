@@ -257,9 +257,11 @@ enum FileNaming {
         return lstat(path, &st) == 0
     }
 
-    /// Returns a URL that does not exist yet. `copy` uses GNOME's "name (copy).ext" style.
-    static func unique(_ url: URL, isDirectory: Bool, copy: Bool) -> URL {
-        if !occupied(url.path) { return url }
+    /// Returns a URL that does not exist yet and isn't in `taken` (paths already promised to other items).
+    /// `copy` uses GNOME's "name (copy).ext" style.
+    static func unique(_ url: URL, isDirectory: Bool, copy: Bool, taken: Set<String> = []) -> URL {
+        func free(_ u: URL) -> Bool { !taken.contains(u.path) && !occupied(u.path) }
+        if free(url) { return url }
         let dir = url.deletingLastPathComponent()
         let ext = isDirectory ? "" : url.pathExtension
         let base = ext.isEmpty ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
@@ -267,7 +269,7 @@ enum FileNaming {
         while true {
             let suffix = copy ? (i == 1 ? " (copy)" : " (copy \(i))") : " (\(i + 1))"
             let candidate = dir.appendingPathComponent(base + suffix + (ext.isEmpty ? "" : "." + ext))
-            if !occupied(candidate.path) { return candidate }
+            if free(candidate) { return candidate }
             i += 1
         }
     }

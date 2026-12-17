@@ -111,9 +111,8 @@ import Testing
         #expect(try String(contentsOf: locked.appendingPathComponent("a.txt"), encoding: .utf8) == "hello")
     }
 
-    /// Two sources with the same name both plan the same free target; the second must fail without deleting
-    /// or merging into the first one's copy (the same happens when anything takes the name mid-copy).
-    @Test func failedItemLeavesOthersAlone() throws {
+    /// Same-named sources pasted together (from search results, say) each get their own name.
+    @Test func sameNamedSourcesGetFreeNames() throws {
         defer { try? fm.removeItem(at: root) }
         let other = root.appendingPathComponent("other")
         try fm.createDirectory(at: other.appendingPathComponent("src"), withIntermediateDirectories: true)
@@ -121,10 +120,32 @@ import Testing
         try Data("b".utf8).write(to: other.appendingPathComponent("src/b.txt"))
 
         let files = run([src.appendingPathComponent("sub/a.txt"), other.appendingPathComponent("a.txt")], to: dest)
+        #expect(files.errors.isEmpty)
+        #expect(try String(contentsOf: dest.appendingPathComponent("a.txt"), encoding: .utf8) == "hello")
+        #expect(try String(contentsOf: dest.appendingPathComponent("a (copy).txt"), encoding: .utf8) == "other")
+
+        let folders = run([src, other.appendingPathComponent("src")], to: dest)
+        #expect(folders.errors.isEmpty)
+        #expect(fm.fileExists(atPath: dest.appendingPathComponent("src/sub/a.txt").path))
+        #expect(fm.fileExists(atPath: dest.appendingPathComponent("src (copy)/b.txt").path))
+    }
+
+    /// When a planned name is taken before the item is copied, that item must fail without deleting or merging
+    /// into what took it. On a case-insensitive disk "A.txt" is free while planning but taken once "a.txt" is
+    /// copied, which makes that race repeatable.
+    @Test func failedItemLeavesOthersAlone() throws {
+        defer { try? fm.removeItem(at: root) }
+        guard FileNaming.occupied(src.appendingPathComponent("SUB").path) else { return }   // case-sensitive disk
+        let other = root.appendingPathComponent("other")
+        try fm.createDirectory(at: other.appendingPathComponent("SRC"), withIntermediateDirectories: true)
+        try Data("other".utf8).write(to: other.appendingPathComponent("A.txt"))
+        try Data("b".utf8).write(to: other.appendingPathComponent("SRC/b.txt"))
+
+        let files = run([src.appendingPathComponent("sub/a.txt"), other.appendingPathComponent("A.txt")], to: dest)
         #expect(files.errors.count == 1)
         #expect(try String(contentsOf: dest.appendingPathComponent("a.txt"), encoding: .utf8) == "hello")
 
-        let folders = run([src, other.appendingPathComponent("src")], to: dest)
+        let folders = run([src, other.appendingPathComponent("SRC")], to: dest)
         #expect(folders.errors.count == 1)
         #expect(fm.fileExists(atPath: dest.appendingPathComponent("src/sub/a.txt").path))
         #expect(!fm.fileExists(atPath: dest.appendingPathComponent("src/b.txt").path))

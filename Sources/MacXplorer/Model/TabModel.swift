@@ -324,7 +324,8 @@ final class TabModel: Identifiable {
         }
         if !lib.showHidden { base = base.filter { !$0.isHidden } }
         if searchActive { base = base.filter { searchKind.matches($0) } }
-        if location != .recent || isShowingSearchResults {
+        // Recent keeps its last-used order until a sort is chosen there.
+        if location != .recent || isShowingSearchResults || lib.hasOwnSort(for: sortPlace) {
             let key = sortKey, asc = sortAscending, ff = lib.foldersFirst
             base.sort { Self.ordered($0, $1, key, asc, ff) }
         }

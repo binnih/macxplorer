@@ -149,7 +149,7 @@ struct OperationRow: View {
                         .truncationMode(.middle)
                 }
                 if !op.isActive && op.errors.count > (op.phase == .failed ? 1 : 0) {
-                    ForEach(op.errors.prefix(3), id: \.self) { e in
+                    ForEach(Array(op.errors.prefix(3).enumerated()), id: \.offset) { _, e in   // messages can repeat
                         Text(e).font(.caption2).foregroundStyle(.red).lineLimit(2)
                     }
                 }
