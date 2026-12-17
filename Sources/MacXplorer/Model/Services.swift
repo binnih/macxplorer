@@ -137,6 +137,14 @@ final class Library {
         if s != starred { starred = s }
         let b = bookmarks.map(moved)
         if b != bookmarks { bookmarks = b }
+        // Targets are under `to` and sources under `from`, so a renamed key never lands on another one being renamed.
+        func rekeyed<V>(_ d: [String: V]) -> [String: V] {
+            var out = d
+            for (k, v) in d where moved(k) != k { out[k] = nil; out[moved(k)] = v }
+            return out
+        }
+        if folderSorts.keys.contains(where: { moved($0) != $0 }) { folderSorts = rekeyed(folderSorts) }
+        if folderColumns.keys.contains(where: { moved($0) != $0 }) { folderColumns = rekeyed(folderColumns) }
     }
 }
 

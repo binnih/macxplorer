@@ -535,28 +535,37 @@ final class TabModel: Identifiable {
         }
     }
 
+    /// Called by undo and redo. The moves run off the main thread (on a network share each one waits on the server),
+    /// but the opposite step is registered at once, inside the undo or redo call, so the undo manager files it as
+    /// the redo (or the next undo) instead of a new step; it replays only what really moved.
     func performMoves(_ pairs: [(URL, URL)], name: String) {
-        var done: [(URL, URL)] = []
-        var errors: [String] = []
-        for (from, to) in pairs {
-            do {
-                try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try FileManager.default.moveItem(at: from, to: to)
-                Library.shared.itemMoved(from: from, to: to)
-                done.append((from, to))
-            } catch {
-                errors.append("\(from.lastPathComponent): \(error.localizedDescription)")
-            }
-        }
-        if !done.isEmpty {
-            registerUndo(name) { $0.performMoves(done.map { ($0.1, $0.0) }, name: name) }
+        let moved = MovedPairs()
+        registerUndo(name) { $0.performMoves(moved.pairs.map { ($0.1, $0.0) }, name: name) }
+        Operations.shared.running += 1
+        Task {
+            let (done, errors) = await Task.detached { () -> ([(URL, URL)], [String]) in
+                var done: [(URL, URL)] = [], errors: [String] = []
+                for (from, to) in pairs {
+                    do {
+                        try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try FileManager.default.moveItem(at: from, to: to)
+                        done.append((from, to))
+                    } catch {
+                        errors.append("\(from.lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
+                return (done, errors)
+            }.value
+            Operations.shared.running -= 1
+            moved.pairs = done
+            for (from, to) in done { Library.shared.itemMoved(from: from, to: to) }
             if let cur = location.folderURL {
                 let here = done.map(\.1).filter { $0.deletingLastPathComponent().path == cur.path }
                 if !here.isEmpty { pendingSelection = Set(here.map(\.path)) }
             }
+            if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
+            window?.reloadAllTabs()
         }
-        if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
-        window?.reloadAllTabs()
     }
 
     // MARK: Clipboard
@@ -649,26 +658,34 @@ final class TabModel: Identifiable {
             window?.confirmDeletePermanently(urls)
             return
         }
-        var pairs: [(URL, URL)] = []
-        var errors: [String] = []
-        for u in urls {
-            var out: NSURL?
-            do {
-                try FileManager.default.trashItem(at: u, resultingItemURL: &out)
-                if let o = out as URL? { pairs.append((u, o)) }
-            } catch {
-                errors.append("\(u.lastPathComponent): \(error.localizedDescription)")
-            }
-        }
-        if !pairs.isEmpty {
-            registerUndo("Move to Trash") { $0.performMoves(pairs.map { ($0.1, $0.0) }, name: "Move to Trash") }
-            if toast {
+        // Registered at once, like performMoves: undo of a copy trashes through here, and this must be its redo.
+        let trashed = MovedPairs()
+        registerUndo("Move to Trash") { $0.performMoves(trashed.pairs.map { ($0.1, $0.0) }, name: "Move to Trash") }
+        Operations.shared.running += 1
+        Task {
+            // Off the main thread: on a network share each item waits on the server.
+            let (pairs, errors) = await Task.detached { () -> ([(URL, URL)], [String]) in
+                var pairs: [(URL, URL)] = [], errors: [String] = []
+                for u in urls {
+                    var out: NSURL?
+                    do {
+                        try FileManager.default.trashItem(at: u, resultingItemURL: &out)
+                        if let o = out as URL? { pairs.append((u, o)) }
+                    } catch {
+                        errors.append("\(u.lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
+                return (pairs, errors)
+            }.value
+            Operations.shared.running -= 1
+            trashed.pairs = pairs
+            if !pairs.isEmpty && toast {
                 window?.showToast(pairs.count == 1 ? "“\(pairs[0].0.lastPathComponent)” moved to trash"
                                                    : "\(pairs.count) items moved to trash", undo: true)
             }
+            if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
+            window?.reloadAllTabs()
         }
-        if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
-        window?.reloadAllTabs()
     }
 
     func deletePermanently(_ urls: [URL]) {
@@ -717,19 +734,15 @@ final class TabModel: Identifiable {
         guard !name.isEmpty, name != url.lastPathComponent else { return }
         guard !name.contains("/") else { window?.showError("File names cannot contain “/”."); return }
         let dest = url.deletingLastPathComponent().appendingPathComponent(name)
+        // A case-only change "exists" on a case-insensitive disk; moveItem still renames it there, and on a
+        // case-sensitive disk it refuses to replace the other file (rename(2) would overwrite it).
         let caseOnly = dest.path.lowercased() == url.path.lowercased()
         if !caseOnly && FileManager.default.fileExists(atPath: dest.path) {
             window?.showError("The name “\(name)” is already used in this location. Please use a different name.")
             return
         }
         do {
-            if caseOnly {
-                // moveItem refuses, since the new name "exists"; rename(2) does it in one step, so a
-                // failure leaves the item where it was.
-                if Darwin.rename(url.path, dest.path) != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-            } else {
-                try FileManager.default.moveItem(at: url, to: dest)
-            }
+            try FileManager.default.moveItem(at: url, to: dest)
             Library.shared.itemMoved(from: url, to: dest)
             registerUndo("Rename") { $0.performMoves([(dest, url)], name: "Rename") }
             pendingSelection = [dest.path]

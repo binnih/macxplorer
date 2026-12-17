@@ -207,6 +207,26 @@ import Testing
         #expect(FileIdentity.unchanged([f], [id]).isEmpty)
     }
 
+    /// Changing only the capitals: works on a normal disk, and on a case-sensitive disk never replaces the
+    /// other file that already has that name.
+    @MainActor @Test func caseOnlyRenameNeverOverwrites() throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive(format: "Case-sensitive APFS")
+        defer { detach(mount) }
+        try Data("keep".utf8).write(to: mount.appendingPathComponent("README"))
+        try Data("other".utf8).write(to: mount.appendingPathComponent("readme"))
+        let model = WindowModel(location: .folder(mount))
+        model.activeTab.rename(mount.appendingPathComponent("readme"), to: "README")
+        #expect(try String(contentsOf: mount.appendingPathComponent("README"), encoding: .utf8) == "keep")
+        #expect(try String(contentsOf: mount.appendingPathComponent("readme"), encoding: .utf8) == "other")
+        #expect(model.errorMessage != nil)
+
+        let notes = dest.appendingPathComponent("notes.txt")
+        try Data("n".utf8).write(to: notes)
+        model.activeTab.rename(notes, to: "Notes.txt")
+        #expect(try fm.contentsOfDirectory(atPath: dest.path) == ["Notes.txt"])
+    }
+
     @Test func ancestorNeedsWholeFolderName() {
         #expect(FileNaming.isAncestor("/a/b", of: "/a/b/c"))
         #expect(!FileNaming.isAncestor("/a/b", of: "/a/bc"))

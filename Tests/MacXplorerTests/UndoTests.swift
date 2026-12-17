@@ -74,6 +74,34 @@ import Testing
         #expect(lib.bookmarks == [b.appendingPathComponent("proj").path])
     }
 
+    /// Undo and redo of a rename run off the main thread, yet the redo must still be filed as the redo; the folder's
+    /// own sort follows it each time.
+    @Test func renameUndoRedoCarriesFolderSort() async throws {
+        let root = fm.temporaryDirectory.appendingPathComponent("macxplorer-undo-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let a = root.appendingPathComponent("A"), b = root.appendingPathComponent("B")
+        try fm.createDirectory(at: a, withIntermediateDirectories: true)
+
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(root))
+        model.attach(window)
+        defer { model.teardown() }
+        let um = try #require(window.undoManager)
+        let lib = Library.shared
+        lib.rememberSort(.size, ascending: false, for: a.path)
+
+        model.activeTab.rename(a, to: "B")
+        #expect(fm.fileExists(atPath: b.path) && lib.hasOwnSort(for: b.path) && !lib.hasOwnSort(for: a.path))
+        um.undo()
+        try await waitFor("the undo") { fm.fileExists(atPath: a.path) && !Operations.shared.hasActiveTransfers }
+        try await waitFor("the sort") { lib.hasOwnSort(for: a.path) }
+        #expect(um.canRedo)
+        um.redo()
+        try await waitFor("the redo") { fm.fileExists(atPath: b.path) && lib.hasOwnSort(for: b.path) }
+        #expect(lib.sort(for: b.path) == (.size, false))
+    }
+
     /// Undo of a copy leaves alone a different file that has taken the copy's name since.
     /// (Only that case is run: the other one would put a test file in your real Trash.)
     @Test func undoCopySparesFileThatTookItsName() async throws {
