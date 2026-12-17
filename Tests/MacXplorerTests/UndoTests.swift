@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import MacXplorer
 
-/// Undo and redo of a move run through a window's undo manager and the transfer engine, as in the app.
+/// Moves as the app runs them: through a window's tabs, its undo manager and the transfer engine.
 @MainActor @Suite struct UndoTests {
     let fm = FileManager.default
 
@@ -44,4 +44,60 @@ import Testing
         #expect(text(b.appendingPathComponent("a (2).txt")) == "moved")   // the engine keeps the name it came back with
         #expect(text(a.appendingPathComponent("a.txt")) == "new")
     }
+
+    /// Starts a move in a new tab and returns that tab's id, keeping no reference to the tab itself.
+    private func moveInNewTab(_ model: WindowModel, _ item: URL, to dest: URL) -> UUID {
+        model.newTab()
+        model.activeTab.transfer([item], to: dest, move: true)
+        return model.activeTab.id
+    }
+
+    /// Closing the tab that started a move must not stop bookmarks from following the moved folder.
+    @Test func bookmarksFollowMoveAfterTabCloses() async throws {
+        let root = fm.temporaryDirectory.appendingPathComponent("macxplorer-undo-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let proj = root.appendingPathComponent("A/proj"), b = root.appendingPathComponent("B")
+        try fm.createDirectory(at: proj, withIntermediateDirectories: true)
+        try fm.createDirectory(at: b, withIntermediateDirectories: true)
+
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(root))
+        model.attach(window)
+        defer { model.teardown() }
+        let lib = Library.shared, saved = lib.bookmarks
+        defer { lib.bookmarks = saved }
+        lib.bookmarks = [proj.path]
+
+        model.closeTab(moveInNewTab(model, proj, to: b))
+        try await waitFor("the move") { !Operations.shared.hasActiveTransfers && lib.bookmarks != [proj.path] }
+        #expect(lib.bookmarks == [b.appendingPathComponent("proj").path])
+    }
+
+    /// Undo of a copy leaves alone a different file that has taken the copy's name since.
+    /// (Only that case is run: the other one would put a test file in your real Trash.)
+    @Test func undoCopySparesFileThatTookItsName() async throws {
+        let root = fm.temporaryDirectory.appendingPathComponent("macxplorer-undo-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let a = root.appendingPathComponent("A"), b = root.appendingPathComponent("B")
+        try fm.createDirectory(at: a, withIntermediateDirectories: true)
+        try fm.createDirectory(at: b, withIntermediateDirectories: true)
+        try Data("original".utf8).write(to: a.appendingPathComponent("photo.jpg"))
+        let copy = b.appendingPathComponent("photo.jpg")
+
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(b))
+        model.attach(window)
+        defer { model.teardown() }
+        let um = try #require(window.undoManager)
+
+        model.activeTab.transfer([a.appendingPathComponent("photo.jpg")], to: b, move: false)
+        try await waitFor("the copy") { um.canUndo }
+        try fm.removeItem(at: copy)
+        try Data("someone else's".utf8).write(to: copy)
+        um.undo()
+        #expect(try String(contentsOf: copy, encoding: .utf8) == "someone else's")
+    }
 }
+

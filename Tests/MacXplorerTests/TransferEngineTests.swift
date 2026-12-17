@@ -61,10 +61,10 @@ import Testing
     }
 
     /// A small disk image stands in for another drive. Detach it with `detach`.
-    private func attachDrive() throws -> URL {
+    private func attachDrive(format: String = "APFS") throws -> URL {
         let image = root.appendingPathComponent("drive.dmg")
         let mount = root.appendingPathComponent("drive")
-        let made = Shell.run("/usr/bin/hdiutil", ["create", "-size", "20m", "-fs", "APFS", "-volname", "MXTest", image.path])
+        let made = Shell.run("/usr/bin/hdiutil", ["create", "-size", "20m", "-fs", format, "-volname", "MXTEST", image.path])
         try #require(made.status == 0, "hdiutil create: \(made.output)")
         let attached = Shell.run("/usr/bin/hdiutil", ["attach", image.path, "-mountpoint", mount.path, "-nobrowse"])
         try #require(attached.status == 0, "hdiutil attach: \(attached.output)")
@@ -170,6 +170,41 @@ import Testing
         let r = Shell.run("/usr/bin/gzip", ["-dc", a.path + ".gz"], stdout: out)
         #expect(r.status == 0)
         #expect(try String(contentsOf: out, encoding: .utf8) == "hello")
+    }
+
+    /// What Undo of a copy (or new folder, link…) moves to the Trash: the same file, edited or renamed back,
+    /// but not a different file now at the path, nor a path that is empty.
+    @Test func undoTrashesOnlyTheCreatedFile() throws {
+        defer { try? fm.removeItem(at: root) }
+        let f = dest.appendingPathComponent("made.txt"), link = dest.appendingPathComponent("link")
+        try Data("one".utf8).write(to: f)
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "nowhere")   // a broken link still counts
+        let ids = [FileIdentity(f), FileIdentity(link)]
+        #expect(FileIdentity.unchanged([f, link], ids) == [f, link])
+
+        let h = try FileHandle(forWritingTo: f); try h.seekToEnd(); try h.write(contentsOf: Data(" two".utf8)); try h.close()
+        let moved = dest.appendingPathComponent("moved.txt")
+        try fm.moveItem(at: f, to: moved); try fm.moveItem(at: moved, to: f)
+        #expect(FileIdentity.unchanged([f], [ids[0]]) == [f])
+
+        try fm.removeItem(at: f)
+        #expect(FileIdentity.unchanged([f], [ids[0]]).isEmpty)
+        try Data("someone else's".utf8).write(to: f)
+        #expect(FileIdentity.unchanged([f], [ids[0]]).isEmpty)
+    }
+
+    /// A FAT drive (USB sticks, SD cards) gives a new file at a path the old one's file number.
+    @Test func undoTellsFilesApartOnFAT() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive(format: "MS-DOS")
+        defer { detach(mount) }
+        let f = mount.appendingPathComponent("photo.jpg")
+        try Data("one".utf8).write(to: f)
+        let id = FileIdentity(f)
+        try fm.removeItem(at: f)
+        try await Task.sleep(for: .milliseconds(2100))   // FAT keeps creation times to 2 seconds
+        try Data("someone else's".utf8).write(to: f)
+        #expect(FileIdentity.unchanged([f], [id]).isEmpty)
     }
 
     @Test func ancestorNeedsWholeFolderName() {

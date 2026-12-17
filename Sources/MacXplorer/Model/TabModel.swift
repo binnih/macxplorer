@@ -525,6 +525,16 @@ final class TabModel: Identifiable {
         um.setActionName(name)
     }
 
+    /// Undo of creating `urls`: moves each to the Trash only if it is still the item that was created, so a
+    /// different file that has taken its path since is left alone. The identities are read off the main thread:
+    /// on a network share each lookup waits on the server.
+    private func registerTrashUndo(_ name: String, _ urls: [URL]) {
+        Task { [weak self] in
+            let ids = await Task.detached { urls.map(FileIdentity.init) }.value
+            self?.registerUndo(name) { tab in tab.trash(FileIdentity.unchanged(urls, ids), toast: false) }
+        }
+    }
+
     func performMoves(_ pairs: [(URL, URL)], name: String) {
         var done: [(URL, URL)] = []
         var errors: [String] = []
@@ -572,6 +582,12 @@ final class TabModel: Identifiable {
     func transfer(_ urls: [URL], to dest: URL, move: Bool, moved: (@MainActor ([(URL, URL)]) -> Void)? = nil) {
         let op = FileOperation(sources: urls, destination: dest, move: move)
         op.onFinish = { [weak self] op in
+            // Not left to the tab: it may have been closed while the move ran, and bookmarks, stars and a pending
+            // Cut must follow the items anyway.
+            if move && !op.completed.isEmpty {
+                for (a, b) in op.completed { Library.shared.itemMoved(from: a, to: b) }
+                if op.completed.contains(where: { FileClipboard.shared.isCut($0.0) }) { FileClipboard.shared.clearCut() }
+            }
             moved?(op.completed)
             // Stopping on purpose isn't an error; the panel already says what happened.
             self?.finishTransfer(op.completed, move: move, errors: op.phase == .cancelled ? [] : op.errors, dest: dest,
@@ -583,13 +599,11 @@ final class TabModel: Identifiable {
 
     private func finishTransfer(_ pairs: [(URL, URL)], move: Bool, errors: [String], dest: URL, registersUndo: Bool) {
         if !pairs.isEmpty {
-            if move {
-                for (a, b) in pairs { Library.shared.itemMoved(from: a, to: b) }
-                if pairs.contains(where: { FileClipboard.shared.isCut($0.0) }) { FileClipboard.shared.clearCut() }
-                if registersUndo { registerMoveUndo { pairs } }
+            if move && registersUndo {
+                registerMoveUndo { pairs }
             } else if registersUndo {
                 let created = pairs.map(\.1)
-                registerUndo("Copy") { $0.trash(created, toast: false) }
+                registerTrashUndo("Copy", created)
             }
             if dest.path == location.folderURL?.path { pendingSelection = Set(pairs.map { $0.1.path }) }
             window?.reloadAllTabs()
@@ -736,7 +750,7 @@ final class TabModel: Identifiable {
         }
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-            registerUndo("New Folder") { $0.trash([url], toast: false) }
+            registerTrashUndo("New Folder", [url])
             pendingSelection = [url.path]
             reload()
         } catch {
@@ -754,7 +768,7 @@ final class TabModel: Identifiable {
             else if !FileManager.default.createFile(atPath: url.path, contents: Data()) {
                 throw CocoaError(.fileWriteUnknown)
             }
-            registerUndo("New Document") { $0.trash([url], toast: false) }
+            registerTrashUndo("New Document", [url])
             pendingSelection = [url.path]
             reload()
         } catch {
@@ -771,7 +785,7 @@ final class TabModel: Identifiable {
             catch { window?.showError(error.localizedDescription) }
         }
         if !created.isEmpty {
-            registerUndo("Make Link") { $0.trash(created, toast: false) }
+            registerTrashUndo("Make Link", created)
             pendingSelection = Set(created.map(\.path))
             reload()
         }
@@ -820,7 +834,7 @@ final class TabModel: Identifiable {
                 Operations.shared.running -= 1
                 guard let self else { return }
                 if result.status != 0 { self.window?.showError("Compression failed.\n\(result.output)"); return }
-                self.registerUndo("Compress") { $0.trash([dest], toast: false) }
+                self.registerTrashUndo("Compress", [dest])
                 if dir.path == self.location.folderURL?.path { self.pendingSelection = [dest.path] }
                 self.reload()
             }
@@ -854,7 +868,7 @@ final class TabModel: Identifiable {
                 Operations.shared.running -= 1
                 guard let self else { return }
                 if r.status != 0 { self.window?.showError("Extraction failed.\n\(r.output)"); return }
-                self.registerUndo("Extract") { $0.trash([out], toast: false) }
+                self.registerTrashUndo("Extract", [out])
                 if dir.path == self.location.folderURL?.path { self.pendingSelection = [out.path] }
                 self.reload()
             }

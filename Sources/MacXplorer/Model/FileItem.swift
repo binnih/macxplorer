@@ -281,6 +281,33 @@ enum FileNaming {
     }
 }
 
+/// Which file is at a path, as far as Undo needs to know: creation time, and disk and file number.
+/// Read without following a link.
+struct FileIdentity: Sendable {
+    let device: Int64, file: UInt64, createdSec: Int, createdNsec: Int
+
+    init?(_ url: URL) {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        device = Int64(st.st_dev); file = st.st_ino
+        createdSec = st.st_birthtimespec.tv_sec; createdNsec = st.st_birthtimespec.tv_nsec
+    }
+
+    /// The same file: the same creation time, which survives edits, renames, a network share mounted again and
+    /// apps that save by replacing the file, while a different file put at the path later was created later.
+    /// The disk and file number only where the disk keeps no creation time: FAT drives give a new file at the
+    /// same path the old one's number.
+    func isSame(as o: FileIdentity) -> Bool {
+        if createdSec != 0 || o.createdSec != 0 { return createdSec == o.createdSec && createdNsec == o.createdNsec }
+        return device == o.device && file == o.file
+    }
+
+    /// Those of `urls` that still hold the file recorded for them in `ids`.
+    static func unchanged(_ urls: [URL], _ ids: [FileIdentity?]) -> [URL] {
+        zip(urls, ids).filter { url, id in id.map { FileIdentity(url)?.isSame(as: $0) ?? false } ?? false }.map(\.0)
+    }
+}
+
 // MARK: - Shell
 
 enum Shell {
