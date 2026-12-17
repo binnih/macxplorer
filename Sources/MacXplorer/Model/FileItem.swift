@@ -56,8 +56,7 @@ struct FileItem: Identifiable, Hashable, Sendable {
         contentType = type
         kind = isDirectory ? "Folder" : (type?.localizedDescription ?? "Document")
         if countChildren && isDirectory {
-            childCount = (try? FileManager.default.contentsOfDirectory(atPath: url.path))?
-                .filter { !$0.hasPrefix(".") }.count
+            childCount = Self.childCount(url)
         }
     }
 
@@ -81,7 +80,15 @@ struct FileItem: Identifiable, Hashable, Sendable {
         // macOS counts .dmg as an archive, but disk images are mounted, not extracted (tar can't read them).
         if contentType?.conforms(to: .diskImage) == true { return false }
         if contentType?.conforms(to: .archive) == true { return true }
-        return ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "tbz", "txz"].contains(url.pathExtension.lowercased())
+        return Self.archiveExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    /// Extensions Extract Here knows; also stripped from the archive's name to name what it extracts to.
+    static let archiveExtensions: Set<String> = ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "tbz", "txz"]
+
+    /// Items in a folder, leaving out hidden ones. Nil if it can't be read.
+    static func childCount(_ url: URL) -> Int? {
+        (try? FileManager.default.contentsOfDirectory(atPath: url.path))?.filter { !$0.hasPrefix(".") }.count
     }
 
     var parentDisplay: String {

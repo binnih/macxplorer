@@ -111,7 +111,8 @@ enum TransferEngine {
                 counter.update { $0.totalFiles += 1 }
                 continue
             }
-            guard let entries = enumerate(src, isDir: isDir.boolValue, isLink: isLink, control: control, counter: counter) else {
+            guard let entries = enumerate(src, isDir: isDir.boolValue, isLink: isLink, control: control, counter: counter,
+                                          errors: &result.errors) else {
                 return result
             }
             items.append(Item(src: src, target: target, rename: false, entries: entries))
@@ -139,11 +140,9 @@ enum TransferEngine {
                 }
                 result.pairs.append((item.src, item.target))
             case .cancelled:
-                // The half-copied item is removed; items that finished stay.
-                try? fm.removeItem(at: item.target)
+                // copyTree removed the half-copied item; items that finished stay.
                 return result
             case .failed(let msg):
-                try? fm.removeItem(at: item.target)
                 result.errors.append(msg)
             }
         }
@@ -151,7 +150,8 @@ enum TransferEngine {
     }
 
     private static func enumerate(_ src: URL, isDir: Bool, isLink: Bool,
-                                  control: OperationControl, counter: ProgressCounter) -> [Entry]? {
+                                  control: OperationControl, counter: ProgressCounter,
+                                  errors: inout [String]) -> [Entry]? {
         let fm = FileManager.default
         if isLink {
             let dest = (try? fm.destinationOfSymbolicLink(atPath: src.path)) ?? ""
@@ -164,50 +164,71 @@ enum TransferEngine {
             return [Entry(rel: "", kind: .file(size))]
         }
         var out = [Entry(rel: "", kind: .dir)]
-        guard let e = fm.enumerator(atPath: src.path) else { return out }
-        while let rel = e.nextObject() as? String {
+        let keys: [URLResourceKey] = [.fileResourceTypeKey, .fileSizeKey]
+        // A folder that can't be read is reported, not skipped: otherwise the copy looks complete but isn't.
+        var unreadable: [String] = []
+        guard let e = fm.enumerator(at: src, includingPropertiesForKeys: keys, options: [.producesRelativePathURLs],
+                                    errorHandler: { u, err in
+                                        unreadable.append("Couldn’t read “\(u.lastPathComponent)”, so it wasn’t copied: \(err.localizedDescription)")
+                                        return true
+                                    })
+        else { return out }
+        while let u = e.nextObject() as? URL {
             guard control.checkpoint() else { return nil }
-            let attrs = e.fileAttributes
-            switch attrs?[.type] as? FileAttributeType {
-            case .typeDirectory?:
+            let rel = u.relativePath
+            let v = try? u.resourceValues(forKeys: Set(keys))
+            switch v?.fileResourceType {
+            case .directory?:
                 out.append(Entry(rel: rel, kind: .dir))
-            case .typeSymbolicLink?:
+            case .symbolicLink?:
                 let dest = (try? fm.destinationOfSymbolicLink(atPath: src.appendingPathComponent(rel).path)) ?? ""
                 out.append(Entry(rel: rel, kind: .link(dest)))
                 counter.update { $0.totalFiles += 1 }
-            case .typeRegular?:
-                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            case .regular?:
+                let size = Int64(v?.fileSize ?? 0)
                 out.append(Entry(rel: rel, kind: .file(size)))
                 counter.update { $0.totalFiles += 1; $0.totalBytes += size }
             default:
                 continue   // sockets, devices, etc.
             }
         }
+        errors += unreadable
         return out
     }
 
     private static func copyTree(_ item: Item, control: OperationControl, counter: ProgressCounter) -> Outcome {
         let fm = FileManager.default
         let local = isLocalVolume(item.target.deletingLastPathComponent())
+        // The target name was picked while planning, so something else may have taken it since.
+        // Until our top-level item exists, whatever is there isn't ours to remove.
+        var created = false
+        func removingPartial(_ outcome: Outcome) -> Outcome {
+            if created { try? fm.removeItem(at: item.target) }
+            return outcome
+        }
         for entry in item.entries {
-            guard control.checkpoint() else { return .cancelled }
+            guard control.checkpoint() else { return removingPartial(.cancelled) }
             let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
             let d = entry.rel.isEmpty ? item.target : item.target.appendingPathComponent(entry.rel)
             do {
                 switch entry.kind {
                 case .dir:
-                    // Owner-only until the source's permissions are applied at the end.
-                    try fm.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                    // Owner-only until the source's permissions are applied at the end. Never merges into an
+                    // existing folder: parents come before their contents, so each one is new.
+                    try fm.createDirectory(at: d, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                 case .link(let dest):
                     try fm.createSymbolicLink(atPath: d.path, withDestinationPath: dest)
                     counter.update { $0.files += 1 }
                 case .file(let size):
                     counter.update { $0.current = s.lastPathComponent }
-                    guard try copyFile(s, d, size: size, local: local, control: control, counter: counter) else { return .cancelled }
+                    guard try copyFile(s, d, size: size, local: local, control: control, counter: counter) else {
+                        return removingPartial(.cancelled)
+                    }
                     counter.update { $0.files += 1 }
                 }
+                created = true
             } catch {
-                return .failed("\(s.lastPathComponent): \(error.localizedDescription)")
+                return removingPartial(.failed("\(s.lastPathComponent): \(error.localizedDescription)"))
             }
         }
         // Folder permissions and dates last, so writing their contents doesn't bump them.
@@ -463,6 +484,8 @@ final class FileOperation: Identifiable {
             let tail = errors.isEmpty ? "" : " — \(errors.count) problem\(errors.count == 1 ? "" : "s")"
             return "\(doneFiles) file\(doneFiles == 1 ? "" : "s"), \(Fmt.bytes(max(doneBytes, totalBytes))) in \(Self.duration(secs))\(tail)"
         case .cancelled:
+            // The counter stays as the worker left it, so this says whether copying had begun.
+            if counter.snapshot.preparing { return "Stopped before anything was \(move ? "moved" : "copied")" }
             return "Stopped after \(completed.count) of \(sources.count) item\(sources.count == 1 ? "" : "s") — the unfinished item was removed"
         case .failed:
             return errors.first ?? "Unknown error"

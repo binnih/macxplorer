@@ -279,7 +279,7 @@ struct ShortcutsView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(section.0).font(.headline)
                             Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
-                                ForEach(section.1, id: \.1) { k in
+                                ForEach(section.1, id: \.0) { k in
                                     GridRow {
                                         Text(k.0)
                                             .font(.system(.body, design: .rounded).weight(.medium))

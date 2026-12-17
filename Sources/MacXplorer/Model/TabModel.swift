@@ -262,8 +262,7 @@ final class TabModel: Identifiable {
                 list.map { item in
                     guard item.isDirectory else { return item }
                     var copy = item
-                    copy.childCount = (try? FileManager.default.contentsOfDirectory(atPath: item.url.path))?
-                        .filter { !$0.hasPrefix(".") }.count
+                    copy.childCount = FileItem.childCount(item.url)
                     return copy
                 }
             }.value
@@ -705,9 +704,9 @@ final class TabModel: Identifiable {
         }
         do {
             if caseOnly {
-                let tmp = url.deletingLastPathComponent().appendingPathComponent(".macxplorer-rename-\(UUID().uuidString)")
-                try FileManager.default.moveItem(at: url, to: tmp)
-                try FileManager.default.moveItem(at: tmp, to: dest)
+                // moveItem refuses, since the new name "exists"; rename(2) does it in one step, so a
+                // failure leaves the item where it was.
+                if Darwin.rename(url.path, dest.path) != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
             } else {
                 try FileManager.default.moveItem(at: url, to: dest)
             }
@@ -825,8 +824,7 @@ final class TabModel: Identifiable {
     func extract(_ url: URL) {
         let dir = url.deletingLastPathComponent()
         var base = url
-        let known: Set<String> = ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "tbz", "txz"]
-        while known.contains(base.pathExtension.lowercased()) { base = base.deletingPathExtension() }
+        while FileItem.archiveExtensions.contains(base.pathExtension.lowercased()) { base = base.deletingPathExtension() }
         // A lone compressed file ("log.txt.gz", not ".tar.gz") holds one file, not a folder; tar can't read it.
         let single = ["gz", "bz2", "xz"].contains(url.pathExtension.lowercased())
             && url.deletingPathExtension().pathExtension.lowercased() != "tar"

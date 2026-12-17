@@ -47,7 +47,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
         MainActor.assumeIsolated { ops.cancelAll() }
         Task { @MainActor in
-            for _ in 0..<100 where ops.hasActiveTransfers { try? await Task.sleep(for: .milliseconds(100)) }
+            // No time limit: quitting mid-cleanup would leave a half-copied file under its full name. A copy stuck
+            // on an unreachable share stops when the share's own timeout ends the blocked read.
+            while ops.hasActiveTransfers { try? await Task.sleep(for: .milliseconds(100)) }
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

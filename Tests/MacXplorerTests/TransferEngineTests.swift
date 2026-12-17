@@ -60,18 +60,25 @@ import Testing
         #expect(try String(contentsOf: dest.appendingPathComponent("src/sub/a.txt"), encoding: .utf8) == "hello")
     }
 
-    /// A move to another drive copies the data in chunks, then deletes the original: the path that can lose data.
-    /// A small disk image stands in for the other drive.
-    @Test func moveBetweenDrivesCopiesThenRemovesSource() throws {
-        defer { try? fm.removeItem(at: root) }
+    /// A small disk image stands in for another drive. Detach it with `detach`.
+    private func attachDrive() throws -> URL {
         let image = root.appendingPathComponent("drive.dmg")
         let mount = root.appendingPathComponent("drive")
         let made = Shell.run("/usr/bin/hdiutil", ["create", "-size", "20m", "-fs", "APFS", "-volname", "MXTest", image.path])
         try #require(made.status == 0, "hdiutil create: \(made.output)")
         let attached = Shell.run("/usr/bin/hdiutil", ["attach", image.path, "-mountpoint", mount.path, "-nobrowse"])
         try #require(attached.status == 0, "hdiutil attach: \(attached.output)")
-        defer { _ = Shell.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
         #expect(!Loader.sameVolume(src, mount))
+        return mount
+    }
+
+    private func detach(_ mount: URL) { _ = Shell.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
+
+    /// A move to another drive copies the data in chunks, then deletes the original: the path that can lose data.
+    @Test func moveBetweenDrivesCopiesThenRemovesSource() throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
 
         // Larger than one 1 MB chunk, so the copy loop runs more than once.
         let big = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0) })
@@ -84,6 +91,53 @@ import Testing
         #expect(try String(contentsOf: out.appendingPathComponent("sub/a.txt"), encoding: .utf8) == "hello")
         #expect(try fm.destinationOfSymbolicLink(atPath: out.appendingPathComponent("link").path) == "sub/a.txt")
         #expect(!fm.fileExists(atPath: src.path))
+    }
+
+    /// A move to another drive deletes only what it copied: a folder it couldn't read stays at the source, with
+    /// its parents, and the move says so.
+    @Test func moveBetweenDrivesKeepsWhatItCouldNotCopy() throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        let locked = src.appendingPathComponent("sub")
+        #expect(chmod(locked.path, 0) == 0)
+        defer { chmod(locked.path, 0o755) }
+
+        let r = run([src], to: mount, move: true)
+        #expect(r.errors.count == 2)   // couldn't read "sub"; source not fully removed
+        #expect(try fm.destinationOfSymbolicLink(atPath: mount.appendingPathComponent("src/link").path) == "sub/a.txt")
+        #expect(!FileNaming.occupied(src.appendingPathComponent("link").path))   // copied, so removed
+        chmod(locked.path, 0o755)
+        #expect(try String(contentsOf: locked.appendingPathComponent("a.txt"), encoding: .utf8) == "hello")
+    }
+
+    /// Two sources with the same name both plan the same free target; the second must fail without deleting
+    /// or merging into the first one's copy (the same happens when anything takes the name mid-copy).
+    @Test func failedItemLeavesOthersAlone() throws {
+        defer { try? fm.removeItem(at: root) }
+        let other = root.appendingPathComponent("other")
+        try fm.createDirectory(at: other.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try Data("other".utf8).write(to: other.appendingPathComponent("a.txt"))
+        try Data("b".utf8).write(to: other.appendingPathComponent("src/b.txt"))
+
+        let files = run([src.appendingPathComponent("sub/a.txt"), other.appendingPathComponent("a.txt")], to: dest)
+        #expect(files.errors.count == 1)
+        #expect(try String(contentsOf: dest.appendingPathComponent("a.txt"), encoding: .utf8) == "hello")
+
+        let folders = run([src, other.appendingPathComponent("src")], to: dest)
+        #expect(folders.errors.count == 1)
+        #expect(fm.fileExists(atPath: dest.appendingPathComponent("src/sub/a.txt").path))
+        #expect(!fm.fileExists(atPath: dest.appendingPathComponent("src/b.txt").path))
+    }
+
+    @Test func unreadableFolderIsReported() throws {
+        defer { try? fm.removeItem(at: root) }
+        let locked = src.appendingPathComponent("sub")
+        #expect(chmod(locked.path, 0) == 0)
+        defer { chmod(locked.path, 0o755) }
+        let r = run([src], to: dest)
+        #expect(r.errors.count == 1)
+        #expect(r.errors.first?.contains("“sub”") == true)
     }
 
     /// Extract of a lone "x.gz" decompresses through gzip into a file.
