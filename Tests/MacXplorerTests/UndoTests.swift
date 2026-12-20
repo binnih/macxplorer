@@ -151,8 +151,11 @@ import Testing
         try await waitFor("the move") { um.canUndo }
         um.undo()
         um.redo()   // the move back hasn't even started
-        func moves(to d: URL) -> [FileOperation] { Operations.shared.transfers.filter { $0.destination.path == d.path } }
-        try await waitFor("the redo") { moves(to: b).count == 2 && !moves(to: b).contains(where: \.isActive) }
+        // The redo's own move to B, found by being new: finished moves drop out of the list after 10 s.
+        let before = Set(Operations.shared.transfers.map(\.id))
+        try await waitFor("the redo") {
+            Operations.shared.transfers.contains { $0.destination.path == b.path && !before.contains($0.id) && !$0.isActive }
+        }
         #expect(fm.fileExists(atPath: b.appendingPathComponent("x.txt").path))
         #expect(!fm.fileExists(atPath: a.appendingPathComponent("x.txt").path))
     }

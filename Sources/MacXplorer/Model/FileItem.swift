@@ -116,7 +116,8 @@ enum Location: Hashable, Sendable {
     }
 
     /// The real folder behind a link to one. Listing or searching a link itself fails, and one path per folder
-    /// lets a move tell that its source and destination are the same.
+    /// lets a move tell that its source and destination are the same. Reads every folder on the path: keep it off
+    /// the main thread, since on a share each read waits on the server.
     var resolvingLinks: Location { folderURL.map { .folder($0.resolvingSymlinksInPath()) } ?? self }
 
     var isTrash: Bool { folderURL?.path == Location.trashURL.path }
@@ -379,23 +380,36 @@ enum Loader {
     static func recent() -> [FileItem] {
         let home = Location.homeURL.path
         let r = Shell.run("/usr/bin/mdfind", [
-            "-onlyin", home,
+            "-onlyin", home, "-attr", "kMDItemLastUsedDate",
             "kMDItemLastUsedDate >= $time.today(-30) && kMDItemContentTypeTree != public.folder",
         ])
-        var out: [FileItem] = []
-        for line in r.output.split(separator: "\n") {
-            let path = String(line)
-            guard path.hasPrefix("/"), !path.contains("/Library/"), !path.contains("/.") else { continue }
-            guard var item = FileItem(url: URL(fileURLWithPath: path)) else { continue }
-            if let md = MDItemCreateWithURL(kCFAllocatorDefault, item.url as CFURL),
-               let d = MDItemCopyAttribute(md, kMDItemLastUsedDate) as? Date {
-                item.lastUsed = d
-            }
-            out.append(item)
-            if out.count >= 500 { break }
+        return recentPaths(r.output, home: home, limit: 200).compactMap { path, date in
+            var item = FileItem(url: URL(fileURLWithPath: path))
+            item?.lastUsed = date
+            return item
         }
-        out.sort { ($0.lastUsed ?? .distantPast) > ($1.lastUsed ?? .distantPast) }
-        return Array(out.prefix(200))
+    }
+
+    /// The newest of `mdfind -attr kMDItemLastUsedDate` lines ("<path>   kMDItemLastUsedDate = 2026-11-21 23:01:06 +0000").
+    /// Leaves out hidden items and ~/Library, apart from the iCloud Drive and cloud storage (OneDrive, Dropbox…)
+    /// folders kept there.
+    static func recentPaths(_ output: String, home: String, limit: Int) -> [(String, Date)] {
+        let marker = "   kMDItemLastUsedDate = ", library = home + "/Library/"
+        let dates = DateFormatter()
+        dates.locale = Locale(identifier: "en_US_POSIX")
+        dates.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        var found: [(String, Date)] = []
+        for line in output.split(separator: "\n") {
+            guard let m = line.range(of: marker, options: .backwards), let date = dates.date(from: String(line[m.upperBound...]))
+            else { continue }
+            let path = String(line[..<m.lowerBound])
+            guard path.hasPrefix("/"), !path.contains("/.") else { continue }
+            if path.hasPrefix(library) && !path.hasPrefix(library + "Mobile Documents/") && !path.hasPrefix(library + "CloudStorage/") {
+                continue
+            }
+            found.append((path, date))
+        }
+        return Array(found.sorted { $0.1 > $1.1 }.prefix(limit))
     }
 
     static func search(root: URL, query: String, showHidden: Bool, fullText: Bool,

@@ -291,6 +291,8 @@ import Testing
         #expect(Loader.search(root: try #require(model.activeTab.location.folderURL), query: "a", showHidden: false,
                               fullText: false, isCancelled: { false }).count == 1)
         #expect(Loader.folderStats(link, isCancelled: { false }).items == 1)
+        try Data("b".utf8).write(to: src.appendingPathComponent("sub/b.txt"))   // the real folder is the one watched
+        try await waitFor("the new file") { model.activeTab.displayedItems.count == 2 }
     }
 
     /// Extract Here passes the archive's "downloaded" mark on, to read-only files too, but not through a link.
@@ -317,12 +319,96 @@ import Testing
             model.activeTab.extract(archive)
             try await waitFor("the extraction") { window.undoManager?.canUndo == true }
         }
-        let out = dest.appendingPathComponent("dl/src")
+        let out = dest.appendingPathComponent("dl")   // the archive's one folder, "src", unpacks as "dl"
         for u in [out, out.appendingPathComponent("sub/a.txt"), out.appendingPathComponent("tool"), dest.appendingPathComponent("a.txt")] {
             #expect(marked(u), "\(u.lastPathComponent)")
         }
         #expect(try fm.attributesOfItem(atPath: out.path + "/tool")[.posixPermissions] as? Int == 0o555)
         #expect(!marked(outside))
+    }
+
+    /// Extract Here: an archive holding one folder unpacks as that folder, not inside a second one. Anything else
+    /// stays as it was.
+    @Test func extractUnwrapsOnlyASingleFolder() throws {
+        defer { try? fm.removeItem(at: root) }
+        let one = dest.appendingPathComponent("one"), two = dest.appendingPathComponent("two"), file = dest.appendingPathComponent("file")
+        try fm.createDirectory(at: one.appendingPathComponent("proj"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: one.appendingPathComponent("proj/readme.txt"))
+        try fm.createDirectory(at: two.appendingPathComponent("a"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: two.appendingPathComponent("b.txt"))
+        try fm.createDirectory(at: file, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: file.appendingPathComponent("only.txt"))
+        for out in [one, two, file] { TabModel.unwrapSingleFolder(out) }
+        #expect(try fm.contentsOfDirectory(atPath: one.path) == ["readme.txt"])
+        #expect(try Set(fm.contentsOfDirectory(atPath: two.path)) == ["a", "b.txt"])
+        #expect(try fm.contentsOfDirectory(atPath: file.path) == ["only.txt"])
+        #expect(try fm.contentsOfDirectory(atPath: dest.path).sorted() == ["file", "one", "two"])   // nothing left over
+    }
+
+    /// Opening a folder that is slow to answer (a share whose server is busy or gone) doesn't hold up the window.
+    /// A pipe stands in for it: opening one waits for a writer.
+    @MainActor @Test func slowFolderDoesNotHoldUpTheWindow() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let slow = root.appendingPathComponent("slow")
+        #expect(mkfifo(slow.path, 0o600) == 0)
+        let writer = Task.detached {   // ends the wait after 2 s, so nothing is left blocked
+            try? await Task.sleep(for: .seconds(2))
+            let fd = open(slow.path, O_WRONLY | O_NONBLOCK)
+            if fd >= 0 { close(fd) }
+        }
+        let tab = TabModel(location: .folder(slow), window: nil)
+        let start = Date()
+        tab.start()
+        let waited = Date().timeIntervalSince(start)
+        tab.close()
+        await writer.value
+        #expect(waited < 1)
+    }
+
+    /// Undo of New Folder trashes the folder, but the menu still names New Folder: "Redo Move to Trash" would say the
+    /// opposite of what Redo does. On a disk image, so nothing lands in your Trash.
+    @MainActor @Test func undoOfNewFolderKeepsItsName() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(mount))
+        model.attach(window)
+        defer { model.teardown() }
+        let um = try #require(window.undoManager)
+        let folder = mount.appendingPathComponent("new")
+
+        model.activeTab.createFolder(named: "new")
+        try await waitFor("the undo step") { um.canUndo }
+        um.undo()
+        #expect(um.redoMenuItemTitle == "Redo New Folder")
+        try await waitFor("the trash") { !fm.fileExists(atPath: folder.path) }
+        um.redo()
+        #expect(um.undoMenuItemTitle == "Undo New Folder")
+        try await waitFor("the folder back") { fm.fileExists(atPath: folder.path) }
+    }
+
+    /// Recent keeps the cloud folders kept in ~/Library (iCloud Drive, OneDrive…) and puts the newest first. The rest
+    /// of ~/Library and hidden items stay out.
+    @Test func recentKeepsCloudFilesNewestFirst() {
+        let tag = "   kMDItemLastUsedDate = "
+        let output = [
+            "/Users/u/Documents/old note.txt\(tag)2026-01-02 10:00:00 +0000",
+            "/Users/u/Library/CloudStorage/OneDrive/plan.docx\(tag)2026-03-01 09:00:00 +0000",
+            "/Users/u/Library/Mobile Documents/com~apple~CloudDocs/list.txt\(tag)2026-02-01 09:00:00 +0000",
+            "/Users/u/Library/Caches/x.db\(tag)2026-04-01 09:00:00 +0000",
+            "/Users/u/.config/y\(tag)2026-04-01 09:00:00 +0000",
+            "/Users/u/Music/Library/song.mp3\(tag)2026-01-01 09:00:00 +0000",
+            "/Users/u/no-date.txt\(tag)(null)",
+        ].joined(separator: "\n")
+        #expect(Loader.recentPaths(output, home: "/Users/u", limit: 10).map(\.0) == [
+            "/Users/u/Library/CloudStorage/OneDrive/plan.docx",
+            "/Users/u/Library/Mobile Documents/com~apple~CloudDocs/list.txt",
+            "/Users/u/Documents/old note.txt",
+            "/Users/u/Music/Library/song.mp3",
+        ])
+        #expect(Loader.recentPaths(output, home: "/Users/u", limit: 2).count == 2)
     }
 
     /// A pipe has no data to copy, and reading one waits for a writer, maybe forever: it's refused instead.

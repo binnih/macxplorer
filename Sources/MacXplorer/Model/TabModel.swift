@@ -42,13 +42,14 @@ final class TabModel: Identifiable {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var watcher: DispatchSourceFileSystemObject?
+    @ObservationIgnored private var watchedPath: String?
     @ObservationIgnored private var reloadWork: DispatchWorkItem?
     @ObservationIgnored private var pendingSelection: Set<String>?
     @ObservationIgnored private var observer: NSObjectProtocol?
     @ObservationIgnored private var started = false
 
     init(location: Location, window: WindowModel?) {
-        self.location = location.resolvingLinks
+        self.location = location
         self.window = window
         self.viewMode = Library.shared.defaultViewMode
         self.pathTrail = self.location.folderURL
@@ -87,15 +88,13 @@ final class TabModel: Identifiable {
                 if all || (starred && self.location == .starred) { self.reload() } else { self.rebuild() }
             }
         }
-        watch()
         reload()
     }
 
     func close() {
         loadTask?.cancel()
         searchTask?.cancel()
-        watcher?.cancel()
-        watcher = nil
+        stopWatching()
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
     }
@@ -145,8 +144,7 @@ final class TabModel: Identifiable {
 
     // MARK: Navigation
 
-    func go(to place: Location, select: [URL] = [], mount: Bool = true) {
-        let loc = place.resolvingLinks
+    func go(to loc: Location, select: [URL] = [], mount: Bool = true) {
         if loc == location {
             if !select.isEmpty { applySelection(Set(select.map(\.path))) }
             return
@@ -186,14 +184,7 @@ final class TabModel: Identifiable {
 
     private func navigate(to loc: Location, select: [URL]) {
         location = loc
-        loadSort()
-        if let url = loc.folderURL {
-            if let t = pathTrail, FileNaming.isAncestor(url.path, of: t.path) {
-                // keep the deeper trail
-            } else {
-                pathTrail = url
-            }
-        }
+        followTrail()
         selection = []
         anchor = nil
         cursor = nil
@@ -207,33 +198,60 @@ final class TabModel: Identifiable {
         items = []
         displayedItems = []
         pendingSelection = select.isEmpty ? nil : Set(select.map(\.path))
-        watch()
+        stopWatching()
         reload()
+    }
+
+    /// Sets the sort and the path bar for the location just set.
+    private func followTrail() {
+        loadSort()
+        if let url = location.folderURL {
+            if let t = pathTrail, FileNaming.isAncestor(url.path, of: t.path) {
+                // keep the deeper trail
+            } else {
+                pathTrail = url
+            }
+        }
     }
 
     // MARK: Loading
 
     func reload() {
-        let loc = location
+        let asked = location
         let starred = Array(Library.shared.starred)
         let count = Library.shared.countFolderItems
+        let watching = watchedPath
+        let changed: @Sendable () -> Void = { [weak self] in Task { @MainActor in self?.scheduleReload() } }
         loadTask?.cancel()
         isLoading = true
         loadTask = Task { [weak self] in
-            let result: Result<[FileItem], Error> = await Task.detached(priority: .userInitiated) {
+            let (loc, watch, result) = await Task.detached(priority: .userInitiated) {
+                () -> (Location, DispatchSourceFileSystemObject?, Result<[FileItem], Error>) in
+                let loc = asked.resolvingLinks
+                // Watched before it's listed, so a change made meanwhile isn't missed.
+                let watch = loc.folderURL.flatMap { $0.path == watching ? nil : Self.watch($0, changed: changed) }
                 do {
                     switch loc {
-                    case .folder(let url): return .success(try Loader.list(url, countChildren: false))
-                    case .recent: return .success(Loader.recent())
+                    case .folder(let url): return (loc, watch, .success(try Loader.list(url, countChildren: false)))
+                    case .recent: return (loc, watch, .success(Loader.recent()))
                     case .starred:
-                        return .success(starred.compactMap { FileItem(url: URL(fileURLWithPath: $0), countChildren: count) })
-                    case .otherLocations: return .success([])
+                        return (loc, watch, .success(starred.compactMap { FileItem(url: URL(fileURLWithPath: $0), countChildren: count) }))
+                    case .otherLocations: return (loc, watch, .success([]))
                     }
                 } catch {
-                    return .failure(error)
+                    return (loc, watch, .failure(error))
                 }
             }.value
-            guard let self, !Task.isCancelled, loc == self.location else { return }
+            guard let self, !Task.isCancelled, asked == self.location else { watch?.cancel(); return }
+            if let watch {
+                self.stopWatching()
+                self.watcher = watch
+                self.watchedPath = loc.folderURL?.path
+            }
+            if loc != asked {   // a link: the tab moves to the real folder, without a history step
+                self.location = loc
+                self.followTrail()
+            }
             self.isLoading = false
             switch result {
             case .success(let list):
@@ -302,17 +320,23 @@ final class TabModel: Identifiable {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
-    private func watch() {
-        watcher?.cancel()
-        watcher = nil
-        guard let url = location.folderURL else { return }
+    /// Calls `changed` when something in `url` is added, removed or renamed. Off the main thread, like its queue: on a
+    /// share, opening and closing the folder each wait on the server.
+    private nonisolated static func watch(_ url: URL, changed: @escaping @Sendable () -> Void) -> DispatchSourceFileSystemObject? {
         let fd = Darwin.open(url.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .link], queue: .main)
-        src.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.scheduleReload() } }
+        guard fd >= 0 else { return nil }
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .link],
+                                                            queue: .global(qos: .utility))
+        src.setEventHandler(handler: changed)
         src.setCancelHandler { Darwin.close(fd) }
         src.resume()
-        watcher = src
+        return src
+    }
+
+    private func stopWatching() {
+        watcher?.cancel()
+        watcher = nil
+        watchedPath = nil
     }
 
     func rebuild() {
@@ -537,7 +561,7 @@ final class TabModel: Identifiable {
     private func registerTrashUndo(_ name: String, _ urls: [URL]) {
         Task { [weak self] in
             let ids = await Task.detached { urls.map(FileIdentity.init) }.value
-            self?.registerUndo(name) { tab in tab.trash(FileIdentity.unchanged(urls, ids), toast: false) }
+            self?.registerUndo(name) { tab in tab.trash(FileIdentity.unchanged(urls, ids), toast: false, name: name) }
         }
     }
 
@@ -671,9 +695,10 @@ final class TabModel: Identifiable {
 
     func trashSelection() { trash(selectedItems.map(\.url)) }
 
-    /// Returns the work, which runs in the background.
+    /// Returns the work, which runs in the background. `name` names its undo step: the undo of "New Folder" trashes
+    /// the folder, and its redo must still read "Redo New Folder".
     @discardableResult
-    func trash(_ urls: [URL], toast: Bool = true) -> Task<Void, Never>? {
+    func trash(_ urls: [URL], toast: Bool = true, name: String = "Move to Trash") -> Task<Void, Never>? {
         guard !urls.isEmpty else { return nil }
         if location.isTrash && urls.allSatisfy({ $0.deletingLastPathComponent().path == Location.trashURL.path }) {
             window?.confirmDeletePermanently(urls)
@@ -681,8 +706,8 @@ final class TabModel: Identifiable {
         }
         // Registered at once, like performMoves: undo of a copy trashes through here, and this must be its redo.
         let trashed = MovedPairs()
-        registerUndo("Move to Trash", target: trashed) {
-            $0.performMoves({ trashed.pairs.map { ($0.1, $0.0) } }, after: trashed.task, name: "Move to Trash")
+        registerUndo(name, target: trashed) {
+            $0.performMoves({ trashed.pairs.map { ($0.1, $0.0) } }, after: trashed.task, name: name)
         }
         let step = window?.undoSteps
         Operations.shared.running += 1
@@ -904,7 +929,10 @@ final class TabModel: Identifiable {
                 r = Shell.run("/usr/bin/tar", ["-xf", url.path, "-C", out.path])
             }
             if r.status != 0 { try? FileManager.default.removeItem(at: out) }
-            else if url.pathExtension.lowercased() != "zip" { Quarantine.copy(from: url, to: out) }   // ditto already did
+            else {
+                if !single { Self.unwrapSingleFolder(out) }
+                if url.pathExtension.lowercased() != "zip" { Quarantine.copy(from: url, to: out) }   // ditto already did
+            }
             await MainActor.run {
                 Operations.shared.running -= 1
                 guard let self else { return }
@@ -913,6 +941,22 @@ final class TabModel: Identifiable {
                 if dir.path == self.location.folderURL?.path { self.pendingSelection = [out.path] }
                 self.reload()
             }
+        }
+    }
+
+    /// An archive that holds just one folder (most do) unpacks as that folder, under `out`'s name, instead of inside
+    /// a second folder: "proj/readme.txt", not "proj/proj/readme.txt". Anything else is left as it is.
+    nonisolated static func unwrapSingleFolder(_ out: URL) {
+        let fm = FileManager.default
+        guard let inside = try? fm.contentsOfDirectory(at: out, includingPropertiesForKeys: nil), inside.count == 1,
+              let only = inside.first, (try? only.resourceValues(forKeys: [.fileResourceTypeKey]))?.fileResourceType == .directory
+        else { return }
+        let tmp = out.deletingLastPathComponent().appendingPathComponent(".MacXplorer-\(UUID().uuidString)")
+        guard (try? fm.moveItem(at: out, to: tmp)) != nil else { return }
+        if (try? fm.moveItem(at: tmp.appendingPathComponent(only.lastPathComponent), to: out)) != nil {
+            _ = rmdir(tmp.path)
+        } else {
+            try? fm.moveItem(at: tmp, to: out)   // put it back as it was
         }
     }
 
