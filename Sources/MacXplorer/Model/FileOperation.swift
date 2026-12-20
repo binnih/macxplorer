@@ -106,7 +106,8 @@ enum TransferEngine {
                 result.errors.append("You cannot \(move ? "move" : "copy") “\(src.lastPathComponent)” into itself.")
                 continue
             }
-            let isLink = (try? src.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink ?? false
+            let type = (try? src.resourceValues(forKeys: [.fileResourceTypeKey]))?.fileResourceType
+            let isLink = type == .symbolicLink
             var isDir: ObjCBool = false
             guard isLink || fm.fileExists(atPath: src.path, isDirectory: &isDir) else {
                 result.errors.append("“\(src.lastPathComponent)” no longer exists.")
@@ -120,6 +121,12 @@ enum TransferEngine {
             if move && Loader.sameVolume(src, dest) {
                 items.append(Item(src: src, target: target, rename: true, entries: []))
                 counter.update { $0.totalFiles += 1 }
+                continue
+            }
+            // A pipe or socket has no data to copy, and reading one waits for a writer, maybe forever. (Renaming
+            // it, above, is fine.) Inside folders they are skipped.
+            if let type, [.namedPipe, .socket, .characterSpecial, .blockSpecial].contains(type) {
+                result.errors.append("“\(src.lastPathComponent)” is a special file, such as a pipe or socket, and can’t be copied.")
                 continue
             }
             guard let entries = enumerate(src, isDir: isDir.boolValue, isLink: isLink, control: control, counter: counter,

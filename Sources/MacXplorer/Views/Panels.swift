@@ -94,7 +94,8 @@ struct GeneralPane: View {
         .task {
             let list = urls
             info = await Task.detached(priority: .userInitiated) { Self.load(list) }.value
-            let result = await Task.detached(priority: .userInitiated) { () -> (Int64, Int, Int) in
+            // Closing the window stops the count: a whole disk can take minutes.
+            let result = await inBackground { () -> (Int64, Int, Int) in
                 var bytes: Int64 = 0, files = 0, dirs = 0
                 for u in list {
                     var isDir: ObjCBool = false
@@ -110,7 +111,7 @@ struct GeneralPane: View {
                     }
                 }
                 return (bytes, files, dirs)
-            }.value
+            }
             let (bytes, count, dirs) = result
             if dirs > 0 {
                 sizeText = "\(count) item\(count == 1 ? "" : "s"), totalling \(Fmt.bytes(bytes))"

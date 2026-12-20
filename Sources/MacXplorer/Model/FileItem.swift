@@ -453,6 +453,15 @@ enum Loader {
     }
 }
 
+// MARK: - Background work
+
+/// Runs `work` off the main thread and passes on a cancel of the calling task, which a plain `Task.detached` doesn't:
+/// the work sees it through `Task.isCancelled`.
+func inBackground<T: Sendable>(priority: TaskPriority = .userInitiated, _ work: @escaping @Sendable () -> T) async -> T {
+    let task = Task.detached(priority: priority, operation: work)
+    return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+}
+
 extension NSItemProvider {
     func fileURL() async -> URL? {
         await withCheckedContinuation { c in

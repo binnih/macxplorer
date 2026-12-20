@@ -186,7 +186,8 @@ struct MacXplorerCommands: Commands {
             .keyboardShortcut("v")
             Button("Copy Location") {
                 guard let t = tab else { return }
-                let paths = t.selection.isEmpty ? [t.location.folderURL?.path ?? ""] : t.selectedItems.map(\.url.path)
+                let paths = t.selection.isEmpty ? (t.location.folderURL.map { [$0.path] } ?? []) : t.selectedItems.map(\.url.path)
+                guard !paths.isEmpty else { return }   // Recent or Starred with nothing selected: keep the clipboard
                 FileClipboard.shared.copyText(paths.joined(separator: "\n"))
             }
             .keyboardShortcut("c", modifiers: [.command, .option])

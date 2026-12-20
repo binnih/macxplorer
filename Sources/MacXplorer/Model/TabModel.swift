@@ -259,14 +259,15 @@ final class TabModel: Identifiable {
     /// so the listing appears first and the counts fill in afterwards.
     private func fillChildCounts(_ list: [FileItem], for loc: Location) {
         loadTask = Task { [weak self] in
-            let counted: [FileItem] = await Task.detached(priority: .utility) {
+            // Stops when the tab reloads or goes elsewhere, so counts don't pile up in a busy network folder.
+            let counted: [FileItem] = await inBackground(priority: .utility) {
                 list.map { item in
-                    guard item.isDirectory else { return item }
+                    guard item.isDirectory, !Task.isCancelled else { return item }
                     var copy = item
                     copy.childCount = FileItem.childCount(item.url)
                     return copy
                 }
-            }.value
+            }
             guard let self, !Task.isCancelled, loc == self.location else { return }
             self.items = counted
             self.rebuild()
@@ -520,12 +521,14 @@ final class TabModel: Identifiable {
 
     // MARK: Undo
 
-    private func registerUndo(_ name: String, _ handler: @escaping @MainActor (TabModel) -> Void) {
+    /// `target` lets `removeAllActions(withTarget:)` take back just this step; the tab if not given.
+    private func registerUndo(_ name: String, target: AnyObject? = nil, _ handler: @escaping @MainActor (TabModel) -> Void) {
         guard let um = window?.undoManager else { return }
-        // The undo manager doesn't keep its target alive and crashes once it's gone, so the step holds on to the tab:
-        // Undo then also works after the tab is closed.
-        um.registerUndo(withTarget: self) { _ in MainActor.assumeIsolated { handler(self) } }
+        // The undo manager doesn't keep its target alive and crashes once it's gone, so the step holds on to the tab
+        // (and its target): Undo then also works after the tab is closed.
+        um.registerUndo(withTarget: target ?? self) { _ in MainActor.assumeIsolated { handler(self) } }
         um.setActionName(name)
+        window?.undoRegistered()
     }
 
     /// Undo of creating `urls`: moves each to the Trash only if it is still the item that was created, so a
@@ -544,7 +547,7 @@ final class TabModel: Identifiable {
     /// `after` (the step being undone) has finished, so an undo pressed while that step still runs waits for it.
     func performMoves(_ pairs: @escaping @MainActor () -> [(URL, URL)], after: Task<Void, Never>? = nil, name: String) {
         let moved = MovedPairs()
-        registerUndo(name) { $0.performMoves({ moved.pairs.map { ($0.1, $0.0) } }, after: moved.task, name: name) }
+        registerUndo(name, target: moved) { $0.performMoves({ moved.pairs.map { ($0.1, $0.0) } }, after: moved.task, name: name) }
         Operations.shared.running += 1
         moved.task = Task {
             await after?.value
@@ -564,6 +567,7 @@ final class TabModel: Identifiable {
             }.value
             Operations.shared.running -= 1
             moved.pairs = done
+            if done.isEmpty { window?.undoManager?.removeAllActions(withTarget: moved) }   // nothing to take back
             for (from, to) in done { Library.shared.itemMoved(from: from, to: to) }
             if let cur = location.folderURL {
                 let here = done.map(\.1).filter { $0.deletingLastPathComponent().path == cur.path }
@@ -630,14 +634,23 @@ final class TabModel: Identifiable {
     /// drives it is a full copy, so it needs progress and Stop. The opposite step is registered at once, inside
     /// the undo or redo call, so the undo manager files it as the redo (or the next undo) instead of a new step.
     /// It replays what this step really moved: an item whose old name was taken meanwhile comes back as
-    /// "name (2)", and the redo must move that one, not the new item now holding the old name.
-    private func registerMoveUndo(_ moved: @escaping @MainActor () -> [(URL, URL)]) {
+    /// "name (2)", and the redo must move that one, not the new item now holding the old name. `after` is the step
+    /// being undone: an Undo or Redo pressed while it still runs waits for it before reading what it moved.
+    private func registerMoveUndo(after: Task<Void, Never>? = nil, _ moved: @escaping @MainActor () -> [(URL, URL)]) {
         registerUndo("Move") { tab in
             let done = MovedPairs()   // filled in as the moves below finish
-            for (dir, group) in Dictionary(grouping: moved(), by: { $0.0.deletingLastPathComponent().path }) {
-                tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir), move: true) { done.pairs += $0 }
+            done.task = Task {
+                await after?.value
+                let moves = Dictionary(grouping: moved(), by: { $0.0.deletingLastPathComponent().path }).map { dir, group in
+                    Task {
+                        await withCheckedContinuation { finished in
+                            tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir), move: true) { finished.resume(returning: $0) }
+                        }
+                    }
+                }
+                for m in moves { done.pairs += await m.value }
             }
-            tab.registerMoveUndo { done.pairs }
+            tab.registerMoveUndo(after: done.task) { done.pairs }
         }
     }
 
@@ -658,15 +671,20 @@ final class TabModel: Identifiable {
 
     func trashSelection() { trash(selectedItems.map(\.url)) }
 
-    func trash(_ urls: [URL], toast: Bool = true) {
-        guard !urls.isEmpty else { return }
+    /// Returns the work, which runs in the background.
+    @discardableResult
+    func trash(_ urls: [URL], toast: Bool = true) -> Task<Void, Never>? {
+        guard !urls.isEmpty else { return nil }
         if location.isTrash && urls.allSatisfy({ $0.deletingLastPathComponent().path == Location.trashURL.path }) {
             window?.confirmDeletePermanently(urls)
-            return
+            return nil
         }
         // Registered at once, like performMoves: undo of a copy trashes through here, and this must be its redo.
         let trashed = MovedPairs()
-        registerUndo("Move to Trash") { $0.performMoves({ trashed.pairs.map { ($0.1, $0.0) } }, after: trashed.task, name: "Move to Trash") }
+        registerUndo("Move to Trash", target: trashed) {
+            $0.performMoves({ trashed.pairs.map { ($0.1, $0.0) } }, after: trashed.task, name: "Move to Trash")
+        }
+        let step = window?.undoSteps
         Operations.shared.running += 1
         trashed.task = Task {
             // Off the main thread: on a network share each item waits on the server.
@@ -685,13 +703,16 @@ final class TabModel: Identifiable {
             }.value
             Operations.shared.running -= 1
             trashed.pairs = pairs
-            if !pairs.isEmpty && toast {
+            if pairs.isEmpty { window?.undoManager?.removeAllActions(withTarget: trashed) }   // nothing to take back
+            // Its Undo button undoes the latest step, so only while that's still this one.
+            if !pairs.isEmpty && toast && window?.undoSteps == step {
                 window?.showToast(pairs.count == 1 ? "“\(pairs[0].0.lastPathComponent)” moved to trash"
                                                    : "\(pairs.count) items moved to trash", undo: true)
             }
             if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
             window?.reloadAllTabs()
         }
+        return trashed.task
     }
 
     func deletePermanently(_ urls: [URL]) {

@@ -325,6 +325,65 @@ import Testing
         #expect(!marked(outside))
     }
 
+    /// A pipe has no data to copy, and reading one waits for a writer, maybe forever: it's refused instead.
+    @Test func refusesToCopyAPipe() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let pipe = src.appendingPathComponent("pipe"), target = dest
+        #expect(mkfifo(pipe.path, 0o600) == 0)
+        let copy = Task.detached {
+            TransferEngine.run(sources: [pipe], dest: target, move: false, control: OperationControl(), counter: ProgressCounter())
+        }
+        // A copy that reads the pipe waits here; a writer that comes and goes lets it end, and the test fail.
+        let writer = Task.detached {
+            guard (try? await Task.sleep(for: .seconds(3))) != nil else { return }
+            let fd = open(pipe.path, O_WRONLY | O_NONBLOCK)
+            if fd >= 0 { close(fd) }
+        }
+        let r = await copy.value
+        writer.cancel()
+        #expect(r.errors.count == 1)
+        #expect(try fm.contentsOfDirectory(atPath: target.path).isEmpty)
+    }
+
+    /// Cancelling the caller reaches work run with `inBackground`; a plain detached task never hears of it.
+    @Test func backgroundWorkHearsCancel() async {
+        let caller = Task {
+            await inBackground { () -> Bool in
+                for _ in 0..<2000 where !Task.isCancelled { usleep(1000) }
+                return Task.isCancelled
+            }
+        }
+        caller.cancel()
+        #expect(await caller.value)
+    }
+
+    /// A toast's Undo button undoes the latest step, so the toast for a Move to Trash shows only while that's still
+    /// the latest, and goes as soon as something newer can be undone. On a disk image, so nothing lands in your Trash.
+    @MainActor @Test func trashToastOnlyWhileItsStepIsLatest() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        let a = mount.appendingPathComponent("a.txt"), b = mount.appendingPathComponent("b.txt"), c = mount.appendingPathComponent("c.txt")
+        for f in [a, b, c] { try Data("x".utf8).write(to: f) }
+
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(mount))
+        model.attach(window)
+        defer { model.teardown() }
+        let tab = model.activeTab
+
+        let first = tab.trash([a])
+        tab.rename(b, to: "b2.txt")   // newer than the trash, which is still running
+        await first?.value
+        #expect(model.toast == nil)
+
+        await tab.trash([c])?.value
+        #expect(model.toast?.message == "“c.txt” moved to trash")
+        tab.createFolder(named: "new")   // its undo step is added a moment later
+        try await waitFor("the newer step") { model.toast == nil }
+    }
+
     @Test func ancestorNeedsWholeFolderName() {
         #expect(FileNaming.isAncestor("/a/b", of: "/a/b/c"))
         #expect(!FileNaming.isAncestor("/a/b", of: "/a/bc"))

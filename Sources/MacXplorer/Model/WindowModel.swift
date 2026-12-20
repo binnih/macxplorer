@@ -187,6 +187,15 @@ final class WindowModel {
         toast = nil
     }
 
+    /// Counts undo and redo steps as they are added.
+    @ObservationIgnored private(set) var undoSteps = 0
+
+    /// A new undo or redo step: a toast's Undo button would now undo that step, not the one the toast is about.
+    func undoRegistered() {
+        undoSteps += 1
+        if toast?.canUndo == true { toast = nil }
+    }
+
     // MARK: Header bar
 
     func beginLocationEdit() {
@@ -245,7 +254,8 @@ final class WindowModel {
         let code = e.keyCode
         let editing = win.firstResponder is NSText
 
-        // Tab switching works everywhere: Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PgUp/PgDn, Option+1…9
+        // Tab switching works everywhere: Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PgUp/PgDn. Option+1…9 only outside text
+        // fields: on many keyboards it types @, [ or ].
         if code == 48 && flags.contains(.control) {
             flags.contains(.shift) ? selectPreviousTab() : selectNextTab()
             return true
@@ -254,7 +264,7 @@ final class WindowModel {
             code == 116 ? selectPreviousTab() : selectNextTab()
             return true
         }
-        if flags == [.option], let ch = e.charactersIgnoringModifiers, let n = Int(ch), (1...9).contains(n) {
+        if !editing, flags == [.option], let ch = e.charactersIgnoringModifiers, let n = Int(ch), (1...9).contains(n) {
             selectTab(index: n - 1)
             return true
         }
