@@ -3,14 +3,14 @@ import Foundation
 import Testing
 @testable import MacXplorer
 
+@MainActor func waitFor(_ what: String, _ done: () -> Bool) async throws {
+    for _ in 0..<250 where !done() { try await Task.sleep(for: .milliseconds(20)) }
+    try #require(done(), "timed out waiting for \(what)")
+}
+
 /// Moves as the app runs them: through a window's tabs, its undo manager and the transfer engine.
 @MainActor @Suite struct UndoTests {
     let fm = FileManager.default
-
-    private func waitFor(_ what: String, _ done: () -> Bool) async throws {
-        for _ in 0..<250 where !done() { try await Task.sleep(for: .milliseconds(20)) }
-        try #require(done(), "timed out waiting for \(what)")
-    }
 
     /// Move a.txt from A to B, put a new a.txt in A, undo (the moved file comes back as "a (2).txt"), redo:
     /// the redo must move "a (2).txt" again, never the new a.txt.
@@ -100,6 +100,35 @@ import Testing
         um.redo()
         try await waitFor("the redo") { fm.fileExists(atPath: b.path) && lib.hasOwnSort(for: b.path) }
         #expect(lib.sort(for: b.path) == (.size, false))
+    }
+
+    /// Renames in a new tab and closes it, keeping no reference to the tab itself.
+    private func renameInClosedTab(_ model: WindowModel, _ item: URL, to name: String) {
+        model.newTab()
+        model.activeTab.rename(item, to: name)
+        model.closeActiveTab()
+    }
+
+    /// Undo after the tab that did the work is closed: it must still work (it used to crash the app).
+    @Test func undoWorksAfterItsTabCloses() async throws {
+        let root = fm.temporaryDirectory.appendingPathComponent("macxplorer-undo-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let a = root.appendingPathComponent("a.txt")
+        try Data("x".utf8).write(to: a)
+
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(root))
+        model.attach(window)
+        defer { model.teardown() }
+        let um = try #require(window.undoManager)
+
+        renameInClosedTab(model, a, to: "b.txt")
+        #expect(model.tabs.count == 1)
+        try await Task.sleep(for: .milliseconds(500))   // lets the closed tab's last work let go of it
+        um.undo()
+        try await waitFor("the undo") { fm.fileExists(atPath: a.path) }
     }
 
     /// Undo of a copy leaves alone a different file that has taken the copy's name since.

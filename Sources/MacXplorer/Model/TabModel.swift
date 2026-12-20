@@ -48,10 +48,10 @@ final class TabModel: Identifiable {
     @ObservationIgnored private var started = false
 
     init(location: Location, window: WindowModel?) {
-        self.location = location
+        self.location = location.resolvingLinks
         self.window = window
         self.viewMode = Library.shared.defaultViewMode
-        self.pathTrail = location.folderURL
+        self.pathTrail = self.location.folderURL
         loadSort()
     }
 
@@ -145,7 +145,8 @@ final class TabModel: Identifiable {
 
     // MARK: Navigation
 
-    func go(to loc: Location, select: [URL] = [], mount: Bool = true) {
+    func go(to place: Location, select: [URL] = [], mount: Bool = true) {
+        let loc = place.resolvingLinks
         if loc == location {
             if !select.isEmpty { applySelection(Set(select.map(\.path))) }
             return
@@ -521,7 +522,9 @@ final class TabModel: Identifiable {
 
     private func registerUndo(_ name: String, _ handler: @escaping @MainActor (TabModel) -> Void) {
         guard let um = window?.undoManager else { return }
-        um.registerUndo(withTarget: self) { t in MainActor.assumeIsolated { handler(t) } }
+        // The undo manager doesn't keep its target alive and crashes once it's gone, so the step holds on to the tab:
+        // Undo then also works after the tab is closed.
+        um.registerUndo(withTarget: self) { _ in MainActor.assumeIsolated { handler(self) } }
         um.setActionName(name)
     }
 
@@ -880,6 +883,7 @@ final class TabModel: Identifiable {
                 r = Shell.run("/usr/bin/tar", ["-xf", url.path, "-C", out.path])
             }
             if r.status != 0 { try? FileManager.default.removeItem(at: out) }
+            else if url.pathExtension.lowercased() != "zip" { Quarantine.copy(from: url, to: out) }   // ditto already did
             await MainActor.run {
                 Operations.shared.running -= 1
                 guard let self else { return }

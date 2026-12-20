@@ -112,6 +112,31 @@ import Testing
         #expect(try String(contentsOf: locked.appendingPathComponent("a.txt"), encoding: .utf8) == "hello")
     }
 
+    /// A file saved again while a move to another drive runs keeps its original: only the old version was copied.
+    @Test func moveBetweenDrivesKeepsFilesSavedMeanwhile() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        for i in 0..<500 { try Data(count: 1000).write(to: src.appendingPathComponent("f\(i).bin")) }
+
+        let control = OperationControl(), counter = ProgressCounter(), sources = [src]
+        let move = Task.detached {
+            TransferEngine.run(sources: sources, dest: mount, move: true, control: control, counter: counter)
+        }
+        for _ in 0..<50_000 where counter.snapshot.files < 5 { usleep(100) }
+        control.pause()   // hundreds of files are left, so nothing is deleted yet
+        let out = mount.appendingPathComponent("src")
+        let saved = try #require(try fm.contentsOfDirectory(atPath: out.path).first { $0.hasSuffix(".bin") })
+        try Data("new".utf8).write(to: src.appendingPathComponent(saved), options: .atomic)
+        control.resume()
+
+        let r = await move.value
+        #expect(r.errors.count == 1)   // says something was left behind
+        #expect(try String(contentsOf: src.appendingPathComponent(saved), encoding: .utf8) == "new")
+        #expect(try fm.contentsOfDirectory(atPath: src.path) == [saved])   // everything else did move
+        #expect(try fm.contentsOfDirectory(atPath: out.path).count == 502)
+    }
+
     /// Same-named sources pasted together (from search results, say) each get their own name.
     @Test func sameNamedSourcesGetFreeNames() throws {
         defer { try? fm.removeItem(at: root) }
@@ -249,6 +274,55 @@ import Testing
         for _ in 0..<250 where Operations.shared.running > 0 { try await Task.sleep(for: .milliseconds(20)) }
         #expect(files.allSatisfy { fm.fileExists(atPath: $0.path) })
         #expect(model.errorMessage == nil)
+    }
+
+    /// A link to a folder opens the folder, in the same tab and in a new one, and counts what's in it.
+    @MainActor @Test func linkToFolderOpens() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let link = root.appendingPathComponent("shortcut")
+        try fm.createSymbolicLink(at: link, withDestinationURL: src.appendingPathComponent("sub"))
+        let model = WindowModel(location: .folder(root))
+        defer { model.teardown() }
+
+        model.activeTab.open([try #require(FileItem(url: link))])
+        try await waitFor("the linked folder") { model.activeTab.displayedItems.map(\.name) == ["a.txt"] }
+        model.newTab(.folder(link))
+        try await waitFor("the new tab") { model.activeTab.displayedItems.map(\.name) == ["a.txt"] }
+        #expect(Loader.search(root: try #require(model.activeTab.location.folderURL), query: "a", showHidden: false,
+                              fullText: false, isCancelled: { false }).count == 1)
+        #expect(Loader.folderStats(link, isCancelled: { false }).items == 1)
+    }
+
+    /// Extract Here passes the archive's "downloaded" mark on, to read-only files too, but not through a link.
+    @MainActor @Test func extractKeepsDownloadMark() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mark = "com.apple.quarantine", value = "0083;00000000;Safari;"
+        func marked(_ u: URL) -> Bool { getxattr(u.path, mark, nil, 0, 0, XATTR_NOFOLLOW) > 0 }
+        let outside = root.appendingPathComponent("outside.txt"), tool = src.appendingPathComponent("tool")
+        try Data("o".utf8).write(to: outside)
+        try Data("t".utf8).write(to: tool)
+        #expect(chmod(tool.path, 0o555) == 0)
+        try fm.createSymbolicLink(at: src.appendingPathComponent("out"), withDestinationURL: outside)
+        let tgz = dest.appendingPathComponent("dl.tgz"), gz = dest.appendingPathComponent("a.txt.gz")
+        #expect(Shell.run("/usr/bin/tar", ["-czf", tgz.path, "-C", root.path, "src"]).status == 0)
+        #expect(Shell.run("/usr/bin/gzip", ["-c", src.path + "/sub/a.txt"], stdout: gz).status == 0)
+
+        _ = NSApplication.shared
+        for archive in [tgz, gz] {
+            #expect(setxattr(archive.path, mark, value, value.utf8.count, 0, 0) == 0)
+            let window = NSWindow()
+            let model = WindowModel(location: .folder(dest))
+            model.attach(window)
+            defer { model.teardown() }
+            model.activeTab.extract(archive)
+            try await waitFor("the extraction") { window.undoManager?.canUndo == true }
+        }
+        let out = dest.appendingPathComponent("dl/src")
+        for u in [out, out.appendingPathComponent("sub/a.txt"), out.appendingPathComponent("tool"), dest.appendingPathComponent("a.txt")] {
+            #expect(marked(u), "\(u.lastPathComponent)")
+        }
+        #expect(try fm.attributesOfItem(atPath: out.path + "/tool")[.posixPermissions] as? Int == 0o555)
+        #expect(!marked(outside))
     }
 
     @Test func ancestorNeedsWholeFolderName() {

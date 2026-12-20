@@ -72,6 +72,15 @@ enum TransferEngine {
     private struct Entry { let rel: String; let kind: Kind }
     private struct Item { let src: URL; let target: URL; let rename: Bool; let entries: [Entry] }
     private enum Outcome { case done, cancelled, failed(String) }
+    /// Size and modified date, to tell whether a file was saved again since it was copied.
+    private struct Stamp: Equatable {
+        let size: Int64, sec: Int, nsec: Int
+        init?(_ path: String) {
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return nil }
+            size = st.st_size; sec = st.st_mtimespec.tv_sec; nsec = st.st_mtimespec.tv_nsec
+        }
+    }
 
     private static let chunk = 1 << 20   // 1 MB: small enough that pause/stop react quickly on slow networks
     /// Testing aid (debug builds only): MACXPLORER_THROTTLE=<bytes per second> simulates a slow network share.
@@ -135,10 +144,11 @@ enum TransferEngine {
                 }
                 continue
             }
-            switch copyTree(item, control: control, counter: counter) {
+            var stamps: [String: Stamp]? = move ? [:] : nil
+            switch copyTree(item, stamps: &stamps, control: control, counter: counter) {
             case .done:
-                if move && !removeCopied(item) {
-                    result.errors.append("Moved “\(item.src.lastPathComponent)”, but some items weren’t copied (or couldn’t be removed) and were left in the original location.")
+                if let stamps, !removeCopied(item, stamps) {
+                    result.errors.append("Moved “\(item.src.lastPathComponent)”, but some items weren’t copied, were changed during the move or couldn’t be removed, and were left in the original location.")
                 }
                 result.pairs.append((item.src, item.target))
             case .cancelled:
@@ -198,7 +208,9 @@ enum TransferEngine {
         return out
     }
 
-    private static func copyTree(_ item: Item, control: OperationControl, counter: ProgressCounter) -> Outcome {
+    /// `stamps`, if given, gets each file's stamp from just before it was copied, by relative path.
+    private static func copyTree(_ item: Item, stamps: inout [String: Stamp]?,
+                                 control: OperationControl, counter: ProgressCounter) -> Outcome {
         let fm = FileManager.default
         let local = isLocalVolume(item.target.deletingLastPathComponent())
         // The target name was picked while planning, so something else may have taken it since.
@@ -223,6 +235,7 @@ enum TransferEngine {
                     counter.update { $0.files += 1 }
                 case .file(let size):
                     counter.update { $0.current = s.lastPathComponent }
+                    stamps?[entry.rel] = Stamp(s.path)
                     guard try copyFile(s, d, size: size, local: local, control: control, counter: counter) else {
                         return removingPartial(.cancelled)
                     }
@@ -245,17 +258,22 @@ enum TransferEngine {
     }
 
     /// After copying between volumes for a move, removes only what was copied, deepest first. Anything the copy
-    /// didn't include (sockets, pipes, files added during the move) stays, along with the folders holding it.
-    /// Returns false if anything was left behind.
-    private static func removeCopied(_ item: Item) -> Bool {
+    /// didn't include (sockets, pipes, files added or saved again during the move) stays, along with the folders
+    /// holding it. Returns false if anything was left behind.
+    private static func removeCopied(_ item: Item, _ stamps: [String: Stamp]) -> Bool {
         var clean = true
         for entry in item.entries.reversed() {
             let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
             switch entry.kind {
             case .dir:
                 if Darwin.rmdir(s.path) != 0 { clean = false }   // fails, by design, if anything is still inside
-            case .file, .link:
-                if Darwin.unlink(s.path) != 0 && errno != ENOENT { clean = false }
+            case .file:
+                guard let now = Stamp(s.path) else { if errno != ENOENT { clean = false }; continue }
+                if now != stamps[entry.rel] || (Darwin.unlink(s.path) != 0 && errno != ENOENT) { clean = false }
+            case .link(let dest):
+                guard FileNaming.occupied(s.path) else { continue }
+                let same = (try? FileManager.default.destinationOfSymbolicLink(atPath: s.path)) == dest
+                if !same || (Darwin.unlink(s.path) != 0 && errno != ENOENT) { clean = false }
             }
         }
         return clean

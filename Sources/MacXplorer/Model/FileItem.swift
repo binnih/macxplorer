@@ -115,6 +115,10 @@ enum Location: Hashable, Sendable {
         return nil
     }
 
+    /// The real folder behind a link to one. Listing or searching a link itself fails, and one path per folder
+    /// lets a move tell that its source and destination are the same.
+    var resolvingLinks: Location { folderURL.map { .folder($0.resolvingSymlinksInPath()) } ?? self }
+
     var isTrash: Bool { folderURL?.path == Location.trashURL.path }
 
     var title: String {
@@ -338,6 +342,31 @@ enum Shell {
     }
 }
 
+// MARK: - Download mark
+
+enum Quarantine {
+    /// Gives everything extracted to `root` the "downloaded" mark its archive has, so macOS still checks an app in
+    /// it before its first run. ditto does this for zip files; tar and gzip don't.
+    static func copy(from archive: URL, to root: URL) {
+        let name = "com.apple.quarantine"
+        var value = [UInt8](repeating: 0, count: 1024)
+        let size = getxattr(archive.path, name, &value, value.count, 0, 0)
+        guard size > 0 else { return }
+        func mark(_ path: String) {
+            // Never through a link, which may point outside `root`.
+            if setxattr(path, name, value, size, 0, XATTR_NOFOLLOW) == 0 || errno != EACCES { return }
+            // Read-only items, common in archives, take the mark only while writable.
+            var st = stat()
+            guard lstat(path, &st) == 0, lchmod(path, (st.st_mode & 0o7777) | S_IWUSR) == 0 else { return }
+            setxattr(path, name, value, size, 0, XATTR_NOFOLLOW)
+            lchmod(path, st.st_mode & 0o7777)
+        }
+        mark(root.path)
+        guard let inside = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return }
+        while let u = inside.nextObject() as? URL { mark(u.path) }
+    }
+}
+
 // MARK: - Loading (runs off the main thread)
 
 enum Loader {
@@ -401,7 +430,7 @@ enum Loader {
 
     static func folderStats(_ url: URL, isCancelled: () -> Bool) -> (bytes: Int64, items: Int) {
         guard let e = FileManager.default.enumerator(
-            at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            at: url.resolvingSymlinksInPath(), includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
             options: [], errorHandler: { _, _ in true })
         else { return (0, 0) }
         var total: Int64 = 0
