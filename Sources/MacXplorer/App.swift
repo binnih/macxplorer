@@ -31,6 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.applicationIconImage = NSWorkspace.shared.icon(for: .folder)
         }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// At launch and each time the user comes back: a file manager can stay open for weeks. Asks at most once a day.
+    func applicationDidBecomeActive(_ notification: Notification) {
         MainActor.assumeIsolated { Updates.checkDaily() }
     }
 

@@ -503,18 +503,20 @@ enum Updates {
     private static let latestRelease = URL(string: "https://api.github.com/repos/binnih/macxplorer/releases/latest")!
     private static let lastCheckKey = "lastUpdateCheck"
 
-    /// At launch: at most once a day, and only speaks up when there is a new version.
+    /// At most once a day, and only speaks up when there is a new version.
     @MainActor static func checkDaily() {
         if let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date, Date().timeIntervalSince(last) < 86_400 { return }
+        UserDefaults.standard.set(Date(), forKey: lastCheckKey)   // now, so coming back during the request doesn't ask twice
         check(quiet: true)
     }
 
     /// `quiet`: say nothing when this copy is up to date or GitHub can't be reached.
     @MainActor static func check(quiet: Bool) {
+        // A program run straight from `swift build` has no Info.plist, so there is nothing to compare.
+        guard let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return }
         Task {
             let latest = await latestVersion()
-            if latest != nil { UserDefaults.standard.set(Date(), forKey: lastCheckKey) }   // offline: try again next launch
-            let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+            UserDefaults.standard.set(latest == nil ? nil : Date(), forKey: lastCheckKey)   // offline: try again next time
             let a = NSAlert()
             if let latest, isNewer(latest, than: current) {
                 a.messageText = "MacXplorer \(latest) is available"

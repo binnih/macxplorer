@@ -29,7 +29,7 @@ Press **⌘?** in the app to see every keyboard shortcut.
 
 **Requirements:** macOS 15 or later on an Apple Silicon Mac.
 
-**Updates:** once a day at launch, MacXplorer asks GitHub for the latest release and tells you if it's newer. You can also choose **MacXplorer › Check for Updates…**. It doesn't install anything: **Download** opens the release page.
+**Updates:** once a day, when you open or switch to it, MacXplorer asks GitHub for the latest release and tells you if it's newer. You can also choose **MacXplorer › Check for Updates…**. It doesn't install anything: **Download** opens the release page.
 
 ## Build from source
 
