@@ -29,6 +29,8 @@ Press **⌘?** in the app to see every keyboard shortcut.
 
 **Requirements:** macOS 15 or later on an Apple Silicon Mac.
 
+**Updates:** once a day at launch, MacXplorer asks GitHub for the latest release and tells you if it's newer. You can also choose **MacXplorer › Check for Updates…**. It doesn't install anything: **Download** opens the release page.
+
 ## Build from source
 
 You need the Xcode Command Line Tools (`xcode-select --install`) with Swift 6.
@@ -64,4 +66,4 @@ Sources/MacXplorer/
 
 1. Update `CFBundleShortVersionString` (and `CFBundleVersion`) in `Resources/Info.plist`.
 2. Run `./build.sh --dmg`.
-3. Create a GitHub release and attach the new `.dmg`.
+3. Create a GitHub release tagged `v<version>` (for example `v1.2.2`) and attach the new `.dmg`. Installed copies offer it within a day. Drafts and pre-releases aren't offered.

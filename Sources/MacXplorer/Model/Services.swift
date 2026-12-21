@@ -493,3 +493,58 @@ enum Actions {
         }.prefix(25).map { $0 }
     }
 }
+
+// MARK: - Updates
+
+/// Tells the user when GitHub has a newer release than this copy. It doesn't install it: Download opens the release
+/// page, where the .dmg is.
+enum Updates {
+    static let releasesPage = URL(string: "https://github.com/binnih/macxplorer/releases/latest")!
+    private static let latestRelease = URL(string: "https://api.github.com/repos/binnih/macxplorer/releases/latest")!
+    private static let lastCheckKey = "lastUpdateCheck"
+
+    /// At launch: at most once a day, and only speaks up when there is a new version.
+    @MainActor static func checkDaily() {
+        if let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date, Date().timeIntervalSince(last) < 86_400 { return }
+        check(quiet: true)
+    }
+
+    /// `quiet`: say nothing when this copy is up to date or GitHub can't be reached.
+    @MainActor static func check(quiet: Bool) {
+        Task {
+            let latest = await latestVersion()
+            if latest != nil { UserDefaults.standard.set(Date(), forKey: lastCheckKey) }   // offline: try again next launch
+            let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+            let a = NSAlert()
+            if let latest, isNewer(latest, than: current) {
+                a.messageText = "MacXplorer \(latest) is available"
+                a.informativeText = "You have version \(current). Download the new version, then drag it to Applications to replace this one."
+                a.addButton(withTitle: "Download")
+                a.addButton(withTitle: "Later")
+                if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(releasesPage) }
+            } else if !quiet {
+                a.messageText = latest == nil ? "Couldn’t check for updates" : "MacXplorer is up to date"
+                a.informativeText = latest == nil ? "GitHub couldn’t be reached. Try again later."
+                                                  : "Version \(current) is the newest version."
+                a.runModal()
+            }
+        }
+    }
+
+    /// The latest release's version, from its tag ("v1.2.2" gives "1.2.2"); nil if GitHub can't be reached.
+    static func latestVersion() async -> String? {
+        var request = URLRequest(url: latestRelease, timeoutInterval: 15)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tag = json["tag_name"] as? String else { return nil }
+        return tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+    }
+
+    /// Number by number, so 1.2.10 is newer than 1.2.9. shortcut: assumes x.y.z versions; "1.2.0" counts as newer
+    /// than "1.2", so keep three numbers.
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        a.compare(b, options: .numeric) == .orderedDescending
+    }
+}

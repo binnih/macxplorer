@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.applicationIconImage = NSWorkspace.shared.icon(for: .folder)
         }
         NSApp.activate(ignoringOtherApps: true)
+        MainActor.assumeIsolated { Updates.checkDaily() }
     }
 
     /// Don't silently kill a copy in progress: ask, then stop cleanly (removing the half-copied item) before quitting.
@@ -103,6 +104,10 @@ struct MacXplorerCommands: Commands {
 
     var body: some Commands {
         SidebarCommands()
+
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates…") { Updates.check(quiet: false) }
+        }
 
         CommandGroup(after: .newItem) {
             Button("New Tab") { window?.newTab() }
