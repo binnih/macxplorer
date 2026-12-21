@@ -100,6 +100,10 @@ final class TabModel: Identifiable {
         stopWatching()
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
+        // Undo steps keep a closed tab alive for as long as the window is open; its lists aren't needed anymore.
+        items = []
+        displayedItems = []
+        searchResults = []
     }
 
     // MARK: Derived state
@@ -450,16 +454,17 @@ final class TabModel: Identifiable {
         text = (text as NSString).expandingTildeInPath
         if !text.hasPrefix("/"), let base = location.folderURL { text = base.appendingPathComponent(text).path }
         let url = URL(fileURLWithPath: text).standardizedFileURL
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
-            window?.showError("Unable to find the requested location “\(locationText)”.")
-            return
-        }
-        editingLocation = false
-        if isDir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: url.path) {
-            go(to: .folder(url))
-        } else {
-            go(to: .folder(url.deletingLastPathComponent()), select: [url])
+        let typed = locationText
+        Task {
+            // Off the main thread: a path on a share that stopped answering would freeze the window.
+            let isFolder = await inBackground { () -> Bool? in   // nil: nothing there
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return nil }
+                return isDir.boolValue && (try? url.resourceValues(forKeys: [.isPackageKey]))?.isPackage != true
+            }
+            guard let isFolder else { window?.showError("Unable to find the requested location “\(typed)”."); return }
+            editingLocation = false
+            if isFolder { go(to: .folder(url)) } else { go(to: .folder(url.deletingLastPathComponent()), select: [url]) }
         }
     }
 
@@ -784,26 +789,32 @@ final class TabModel: Identifiable {
 
     // MARK: Create / rename
 
-    func rename(_ url: URL, to newName: String) {
+    // Rename, New Folder, New Document and Make Link touch the disk off the main thread: on a network share each
+    // call waits on the server, and one that stopped answering would freeze the window until macOS gives up.
+
+    /// Returns the work, which runs in the background.
+    @discardableResult
+    func rename(_ url: URL, to newName: String) -> Task<Void, Never>? {
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, name != url.lastPathComponent else { return }
-        guard !name.contains("/") else { window?.showError("File names cannot contain “/”."); return }
+        guard !name.isEmpty, name != url.lastPathComponent else { return nil }
+        guard !name.contains("/") else { window?.showError("File names cannot contain “/”."); return nil }
         let dest = url.deletingLastPathComponent().appendingPathComponent(name)
         // A case-only change "exists" on a case-insensitive disk; moveItem still renames it there, and on a
         // case-sensitive disk it refuses to replace the other file (rename(2) would overwrite it).
         let caseOnly = dest.path.lowercased() == url.path.lowercased()
-        if !caseOnly && FileManager.default.fileExists(atPath: dest.path) {
-            window?.showError("The name “\(name)” is already used in this location. Please use a different name.")
-            return
-        }
-        do {
-            try FileManager.default.moveItem(at: url, to: dest)
+        return Task {
+            let failure = await inBackground { () -> String? in
+                if !caseOnly && FileManager.default.fileExists(atPath: dest.path) {
+                    return "The name “\(name)” is already used in this location. Please use a different name."
+                }
+                do { try FileManager.default.moveItem(at: url, to: dest) } catch { return error.localizedDescription }
+                return nil
+            }
+            if let failure { window?.showError(failure); return }
             Library.shared.itemMoved(from: url, to: dest)
             registerUndo("Rename") { $0.performMoves({ [(dest, url)] }, name: "Rename") }
             pendingSelection = [dest.path]
             reload()
-        } catch {
-            window?.showError(error.localizedDescription)
         }
     }
 
@@ -812,17 +823,17 @@ final class TabModel: Identifiable {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !name.contains("/") else { window?.showError("“\(raw)” is not a valid folder name."); return }
         let url = dir.appendingPathComponent(name)
-        guard !FileManager.default.fileExists(atPath: url.path) else {
-            window?.showError("A folder named “\(name)” already exists.")
-            return
-        }
-        do {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        Task {
+            let failure = await inBackground { () -> String? in
+                if FileManager.default.fileExists(atPath: url.path) { return "A folder named “\(name)” already exists." }
+                do { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false) }
+                catch { return error.localizedDescription }
+                return nil
+            }
+            if let failure { window?.showError(failure); return }
             registerTrashUndo("New Folder", [url])
             pendingSelection = [url.path]
             reload()
-        } catch {
-            window?.showError(error.localizedDescription)
         }
     }
 
@@ -830,32 +841,43 @@ final class TabModel: Identifiable {
         guard let dir = location.folderURL else { return }
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !name.contains("/") else { window?.showError("“\(raw)” is not a valid file name."); return }
-        let url = FileNaming.unique(dir.appendingPathComponent(name), isDirectory: false, copy: false)
-        do {
-            if let template { try FileManager.default.copyItem(at: template, to: url) }
-            else if !FileManager.default.createFile(atPath: url.path, contents: Data()) {
-                throw CocoaError(.fileWriteUnknown)
+        Task {
+            let (url, failure) = await inBackground { () -> (URL?, String?) in
+                let url = FileNaming.unique(dir.appendingPathComponent(name), isDirectory: false, copy: false)
+                do {
+                    if let template { try FileManager.default.copyItem(at: template, to: url) }
+                    else if !FileManager.default.createFile(atPath: url.path, contents: Data()) { throw CocoaError(.fileWriteUnknown) }
+                } catch {
+                    return (nil, error.localizedDescription)
+                }
+                return (url, nil)
             }
+            if let failure { window?.showError(failure) }
+            guard let url else { return }
             registerTrashUndo("New Document", [url])
             pendingSelection = [url.path]
             reload()
-        } catch {
-            window?.showError(error.localizedDescription)
         }
     }
 
     func makeLinks(_ urls: [URL]) {
         guard let dir = location.folderURL else { return }
-        var created: [URL] = []
-        for u in urls {
-            let link = FileNaming.unique(dir.appendingPathComponent("Link to \(u.lastPathComponent)"), isDirectory: true, copy: false)
-            do { try FileManager.default.createSymbolicLink(at: link, withDestinationURL: u); created.append(link) }
-            catch { window?.showError(error.localizedDescription) }
-        }
-        if !created.isEmpty {
-            registerTrashUndo("Make Link", created)
-            pendingSelection = Set(created.map(\.path))
-            reload()
+        Task {
+            let (created, errors) = await inBackground { () -> ([URL], [String]) in
+                var created: [URL] = [], errors: [String] = []
+                for u in urls {
+                    let link = FileNaming.unique(dir.appendingPathComponent("Link to \(u.lastPathComponent)"), isDirectory: true, copy: false)
+                    do { try FileManager.default.createSymbolicLink(at: link, withDestinationURL: u); created.append(link) }
+                    catch { errors.append(error.localizedDescription) }
+                }
+                return (created, errors)
+            }
+            if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
+            if !created.isEmpty {
+                registerTrashUndo("Make Link", created)
+                pendingSelection = Set(created.map(\.path))
+                reload()
+            }
         }
     }
 
@@ -869,12 +891,13 @@ final class TabModel: Identifiable {
             window?.showError("Compress items from one folder at a time.")
             return
         }
-        var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir)
-        let base = urls.count == 1 ? (isDir.boolValue ? first.lastPathComponent : first.deletingPathExtension().lastPathComponent) : "Archive"
-        let dest = FileNaming.unique(dir.appendingPathComponent(base + ".zip"), isDirectory: false, copy: false)
         Operations.shared.running += 1
         Task.detached { [weak self] in
+            // Naming it reads the disk too, so it's done here, off the main thread.
+            var isDir: ObjCBool = false
+            FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir)
+            let base = urls.count == 1 ? (isDir.boolValue ? first.lastPathComponent : first.deletingPathExtension().lastPathComponent) : "Archive"
+            let dest = FileNaming.unique(dir.appendingPathComponent(base + ".zip"), isDirectory: false, copy: false)
             // Build the archive in a private temporary folder, then move it into place. Moving never follows
             // a symlink and fails if something appeared at `dest` meanwhile, so the archive can't be redirected.
             var r = Shell.Result(status: -1, output: "Couldn’t create a temporary folder.")
@@ -913,14 +936,16 @@ final class TabModel: Identifiable {
         let dir = url.deletingLastPathComponent()
         var base = url
         while FileItem.archiveExtensions.contains(base.pathExtension.lowercased()) { base = base.deletingPathExtension() }
+        let name = base.lastPathComponent
         // A lone compressed file ("log.txt.gz", not ".tar.gz") holds one file, not a folder; tar can't read it.
         let single = ["gz", "bz2", "xz"].contains(url.pathExtension.lowercased())
             && url.deletingPathExtension().pathExtension.lowercased() != "tar"
-        let out = single
-            ? FileNaming.unique(url.deletingPathExtension(), isDirectory: false, copy: false)
-            : FileNaming.unique(dir.appendingPathComponent(base.lastPathComponent), isDirectory: true, copy: false)
         Operations.shared.running += 1
         Task.detached { [weak self] in
+            // Naming it reads the disk too, so it's done here, off the main thread.
+            let out = single
+                ? FileNaming.unique(url.deletingPathExtension(), isDirectory: false, copy: false)
+                : FileNaming.unique(dir.appendingPathComponent(name), isDirectory: true, copy: false)
             let r: Shell.Result
             if single {
                 r = Shell.run("/usr/bin/gzip", ["-dc", url.path], stdout: out)   // macOS gzip also reads bzip2 and xz

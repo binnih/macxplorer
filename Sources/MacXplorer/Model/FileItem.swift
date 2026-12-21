@@ -416,7 +416,11 @@ enum Loader {
                        isCancelled: () -> Bool) -> [FileItem] {
         var out: [FileItem] = []
         if fullText {
-            let r = Shell.run("/usr/bin/mdfind", ["-onlyin", root.path, query])
+            // mdfind reads a query starting with "-" as an option and finds nothing. Spotlight ignores the dash in
+            // words anyway, so "-verbose" searches for "verbose"; a dash later on still leaves a word out.
+            let words = String(query.drop { $0 == "-" || $0 == " " })
+            guard !words.isEmpty else { return [] }
+            let r = Shell.run("/usr/bin/mdfind", ["-onlyin", root.path, words])
             for line in r.output.split(separator: "\n") where line.hasPrefix("/") {
                 if isCancelled() || out.count >= 1000 { break }
                 guard let i = FileItem(url: URL(fileURLWithPath: String(line))) else { continue }

@@ -91,7 +91,7 @@ import Testing
         let lib = Library.shared
         lib.rememberSort(.size, ascending: false, for: a.path)
 
-        model.activeTab.rename(a, to: "B")
+        await model.activeTab.rename(a, to: "B")?.value
         #expect(fm.fileExists(atPath: b.path) && lib.hasOwnSort(for: b.path) && !lib.hasOwnSort(for: a.path))
         um.undo()
         try await waitFor("the undo") { fm.fileExists(atPath: a.path) && !Operations.shared.hasActiveTransfers }
@@ -126,6 +126,7 @@ import Testing
 
         renameInClosedTab(model, a, to: "b.txt")
         #expect(model.tabs.count == 1)
+        try await waitFor("the rename") { um.canUndo }   // it finishes in the background, after the tab closed
         try await Task.sleep(for: .milliseconds(500))   // lets the closed tab's last work let go of it
         um.undo()
         try await waitFor("the undo") { fm.fileExists(atPath: a.path) }

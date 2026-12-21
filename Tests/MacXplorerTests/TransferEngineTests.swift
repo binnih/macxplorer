@@ -235,22 +235,43 @@ import Testing
 
     /// Changing only the capitals: works on a normal disk, and on a case-sensitive disk never replaces the
     /// other file that already has that name.
-    @MainActor @Test func caseOnlyRenameNeverOverwrites() throws {
+    @MainActor @Test func caseOnlyRenameNeverOverwrites() async throws {
         defer { try? fm.removeItem(at: root) }
         let mount = try attachDrive(format: "Case-sensitive APFS")
         defer { detach(mount) }
         try Data("keep".utf8).write(to: mount.appendingPathComponent("README"))
         try Data("other".utf8).write(to: mount.appendingPathComponent("readme"))
         let model = WindowModel(location: .folder(mount))
-        model.activeTab.rename(mount.appendingPathComponent("readme"), to: "README")
+        await model.activeTab.rename(mount.appendingPathComponent("readme"), to: "README")?.value
         #expect(try String(contentsOf: mount.appendingPathComponent("README"), encoding: .utf8) == "keep")
         #expect(try String(contentsOf: mount.appendingPathComponent("readme"), encoding: .utf8) == "other")
         #expect(model.errorMessage != nil)
 
         let notes = dest.appendingPathComponent("notes.txt")
         try Data("n".utf8).write(to: notes)
-        model.activeTab.rename(notes, to: "Notes.txt")
+        await model.activeTab.rename(notes, to: "Notes.txt")?.value
         #expect(try fm.contentsOfDirectory(atPath: dest.path) == ["Notes.txt"])
+    }
+
+    /// New Document, Make Link, Compress, New Folder and a typed location read and write the disk in the background
+    /// (a share that stopped answering would freeze the window), then show their result or their error.
+    @MainActor @Test func createActionsFinishInTheBackground() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let model = WindowModel(location: .folder(dest))
+        defer { model.teardown() }
+        let tab = model.activeTab, a = src.appendingPathComponent("sub/a.txt")
+        tab.createFile(named: "note.txt")
+        tab.makeLinks([a])
+        tab.compress([a])
+        try await waitFor("the new items") {
+            Set((try? fm.contentsOfDirectory(atPath: dest.path)) ?? []) == ["note.txt", "Link to a.txt"]
+                && fm.fileExists(atPath: src.appendingPathComponent("sub/a.zip").path)
+        }
+        tab.createFolder(named: "note.txt")
+        try await waitFor("the name-in-use error") { model.errorMessage != nil }
+        tab.locationText = src.path
+        tab.commitLocation()
+        try await waitFor("the typed folder") { tab.location == .folder(src) }
     }
 
     /// Undo pressed before Move to Trash has finished waits for it, then brings everything back. Runs on a disk
@@ -477,7 +498,7 @@ import Testing
         let tab = model.activeTab
 
         let first = tab.trash([a])
-        tab.rename(b, to: "b2.txt")   // newer than the trash, which is still running
+        await tab.rename(b, to: "b2.txt")?.value   // newer than the trash, which may still be running
         await first?.value
         #expect(model.toast == nil)
 

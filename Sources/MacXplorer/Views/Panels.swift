@@ -154,6 +154,8 @@ struct PermissionsPane: View {
     /// For a symlink: the item it points to. Its permissions are shown, read-only, because changing
     /// permissions through a link changes the original item, not the link.
     @State private var linkTarget: URL?
+    /// A change is being written: the next one waits, so it starts from the permissions that change left.
+    @State private var applying = false
 
     private var fileOptions: [(Int, String)] { [(0, "None"), (4, "Read-only"), (6, "Read and write")] }
     private var dirOptions: [(Int, String)] {
@@ -190,8 +192,8 @@ struct PermissionsPane: View {
             }
         }
         .formStyle(.grouped)
-        .disabled(linkTarget != nil)
-        .onAppear(perform: load)
+        .disabled(linkTarget != nil || applying)
+        .task { await load() }
     }
 
     private var symbolic: String {
@@ -213,31 +215,40 @@ struct PermissionsPane: View {
         }
     }
 
-    private func load() {
-        var path = url.path
-        if (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil {
-            let target = url.resolvingSymlinksInPath()
-            linkTarget = target
-            path = target.path
+    // Reading and changing permissions happen off the main thread: on a network share each call waits on the
+    // server, and one that stopped answering would freeze the window.
+
+    private func load() async {
+        let url = self.url
+        let (target, info) = await inBackground { () -> (URL?, (perms: Int, owner: String?, group: String?, isDir: Bool)?) in
+            let target = (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil ? url.resolvingSymlinksInPath() : nil
+            guard let a = try? FileManager.default.attributesOfItem(atPath: (target ?? url).path) else { return (target, nil) }
+            return (target, ((a[.posixPermissions] as? Int) ?? 0, a[.ownerAccountName] as? String, a[.groupOwnerAccountName] as? String,
+                             (a[.type] as? FileAttributeType) == .typeDirectory))
         }
-        guard let a = try? FileManager.default.attributesOfItem(atPath: path) else {
-            if linkTarget != nil { error = "The original item can’t be found." }
+        linkTarget = target
+        guard let info else {
+            if target != nil { error = "The original item can’t be found." }
             return
         }
-        perms = (a[.posixPermissions] as? Int) ?? 0
-        owner = (a[.ownerAccountName] as? String) ?? "—"
-        group = (a[.groupOwnerAccountName] as? String) ?? "—"
-        isDir = (a[.type] as? FileAttributeType) == .typeDirectory
+        perms = info.perms
+        owner = info.owner ?? "—"
+        group = info.group ?? "—"
+        isDir = info.isDir
     }
 
     private func apply(_ p: Int) {
         guard linkTarget == nil else { return }   // never change permissions through a link
-        do {
-            try FileManager.default.setAttributes([.posixPermissions: p], ofItemAtPath: url.path)
-            perms = p
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
+        let path = url.path
+        applying = true
+        Task {
+            let failure = await inBackground { () -> String? in
+                do { try FileManager.default.setAttributes([.posixPermissions: p], ofItemAtPath: path) }
+                catch { return error.localizedDescription }
+                return nil
+            }
+            if let failure { error = failure } else { perms = p; error = nil }
+            applying = false
         }
     }
 }
