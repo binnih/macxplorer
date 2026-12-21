@@ -516,7 +516,8 @@ enum Updates {
         guard let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return }
         Task {
             let latest = await latestVersion()
-            UserDefaults.standard.set(latest == nil ? nil : Date(), forKey: lastCheckKey)   // offline: try again next time
+            // Failed: dated 23 hours back, so the daily check tries again in an hour, not on every switch to the app.
+            UserDefaults.standard.set(Date(timeIntervalSinceNow: latest == nil ? -82_800 : 0), forKey: lastCheckKey)
             let a = NSAlert()
             if let latest, isNewer(latest, than: current) {
                 a.messageText = "MacXplorer \(latest) is available"
