@@ -291,6 +291,9 @@ import Testing
         #expect(Loader.search(root: try #require(model.activeTab.location.folderURL), query: "a", showHidden: false,
                               fullText: false, isCancelled: { false }).count == 1)
         #expect(Loader.folderStats(link, isCancelled: { false }).items == 1)
+        model.activeTab.go(to: .folder(link))   // the folder it's in: Back must not lead to that same folder
+        try await waitFor("the same folder") { !model.activeTab.isLoading }
+        #expect(!model.activeTab.canGoBack)
         try Data("b".utf8).write(to: src.appendingPathComponent("sub/b.txt"))   // the real folder is the one watched
         try await waitFor("the new file") { model.activeTab.displayedItems.count == 2 }
     }
@@ -319,7 +322,7 @@ import Testing
             model.activeTab.extract(archive)
             try await waitFor("the extraction") { window.undoManager?.canUndo == true }
         }
-        let out = dest.appendingPathComponent("dl")   // the archive's one folder, "src", unpacks as "dl"
+        let out = dest.appendingPathComponent("dl/src")   // "src" isn't named like the archive, so it isn't unwrapped
         for u in [out, out.appendingPathComponent("sub/a.txt"), out.appendingPathComponent("tool"), dest.appendingPathComponent("a.txt")] {
             #expect(marked(u), "\(u.lastPathComponent)")
         }
@@ -327,22 +330,36 @@ import Testing
         #expect(!marked(outside))
     }
 
-    /// Extract Here: an archive holding one folder unpacks as that folder, not inside a second one. Anything else
-    /// stays as it was.
+    /// Extract Here: an archive holding one folder of its own name unpacks as that folder, not inside a second one.
+    /// Anything else stays as it was: an app in it ("Foo.app" in "Foo") must keep its name to stay an app.
     @Test func extractUnwrapsOnlyASingleFolder() throws {
         defer { try? fm.removeItem(at: root) }
-        let one = dest.appendingPathComponent("one"), two = dest.appendingPathComponent("two"), file = dest.appendingPathComponent("file")
-        try fm.createDirectory(at: one.appendingPathComponent("proj"), withIntermediateDirectories: true)
-        try Data("x".utf8).write(to: one.appendingPathComponent("proj/readme.txt"))
+        let proj = dest.appendingPathComponent("proj"), app = dest.appendingPathComponent("Foo")
+        let two = dest.appendingPathComponent("two"), file = dest.appendingPathComponent("file")
+        try fm.createDirectory(at: proj.appendingPathComponent("proj"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: proj.appendingPathComponent("proj/readme.txt"))
+        try fm.createDirectory(at: app.appendingPathComponent("Foo.app/Contents"), withIntermediateDirectories: true)
         try fm.createDirectory(at: two.appendingPathComponent("a"), withIntermediateDirectories: true)
         try Data("x".utf8).write(to: two.appendingPathComponent("b.txt"))
         try fm.createDirectory(at: file, withIntermediateDirectories: true)
         try Data("x".utf8).write(to: file.appendingPathComponent("only.txt"))
-        for out in [one, two, file] { TabModel.unwrapSingleFolder(out) }
-        #expect(try fm.contentsOfDirectory(atPath: one.path) == ["readme.txt"])
+        for out in [proj, app, two, file] { TabModel.unwrapSingleFolder(out) }
+        #expect(try fm.contentsOfDirectory(atPath: proj.path) == ["readme.txt"])
+        #expect(try fm.contentsOfDirectory(atPath: app.path) == ["Foo.app"])
         #expect(try Set(fm.contentsOfDirectory(atPath: two.path)) == ["a", "b.txt"])
         #expect(try fm.contentsOfDirectory(atPath: file.path) == ["only.txt"])
-        #expect(try fm.contentsOfDirectory(atPath: dest.path).sorted() == ["file", "one", "two"])   // nothing left over
+        #expect(try fm.contentsOfDirectory(atPath: dest.path).sorted() == ["Foo", "file", "proj", "two"])   // nothing left over
+    }
+
+    /// A move to a link of the folder the item is already in leaves it there, instead of renaming it "a 2.txt". A tab
+    /// opened through a link shows the link's path until the folder has loaded.
+    @Test func moveThroughLinkToItsOwnFolderStaysPut() throws {
+        defer { try? fm.removeItem(at: root) }
+        let sub = src.appendingPathComponent("sub"), link = root.appendingPathComponent("sublink")
+        try fm.createSymbolicLink(at: link, withDestinationURL: sub)
+        let r = run([sub.appendingPathComponent("a.txt")], to: link, move: true)
+        #expect(r.errors.isEmpty && r.pairs.isEmpty)
+        #expect(try fm.contentsOfDirectory(atPath: sub.path) == ["a.txt"])
     }
 
     /// Opening a folder that is slow to answer (a share whose server is busy or gone) doesn't hold up the window.

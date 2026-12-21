@@ -93,6 +93,9 @@ enum TransferEngine {
     static func run(sources: [URL], dest: URL, move: Bool,
                     control: OperationControl, counter: ProgressCounter) -> TransferResult {
         let fm = FileManager.default
+        // The real folder, so the checks below see a link to the source's own folder as that folder: a tab opened
+        // through a link shows the link's path until the folder has loaded.
+        let dest = dest.resolvingSymlinksInPath()
         var result = TransferResult()
         var items: [Item] = []
         var planned = Set<String>()   // nothing is written while planning, so same-named sources would pick one name

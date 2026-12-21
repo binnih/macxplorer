@@ -47,6 +47,8 @@ final class TabModel: Identifiable {
     @ObservationIgnored private var pendingSelection: Set<String>?
     @ObservationIgnored private var observer: NSObjectProtocol?
     @ObservationIgnored private var started = false
+    /// An undo step can keep a closed tab alive and make it reload; it must not start watching its folder again.
+    @ObservationIgnored private var closed = false
 
     init(location: Location, window: WindowModel?) {
         self.location = location
@@ -92,6 +94,7 @@ final class TabModel: Identifiable {
     }
 
     func close() {
+        closed = true
         loadTask?.cancel()
         searchTask?.cancel()
         stopWatching()
@@ -217,6 +220,7 @@ final class TabModel: Identifiable {
     // MARK: Loading
 
     func reload() {
+        guard !closed else { return }
         let asked = location
         let starred = Array(Library.shared.starred)
         let count = Library.shared.countFolderItems
@@ -230,17 +234,15 @@ final class TabModel: Identifiable {
                 let loc = asked.resolvingLinks
                 // Watched before it's listed, so a change made meanwhile isn't missed.
                 let watch = loc.folderURL.flatMap { $0.path == watching ? nil : Self.watch($0, changed: changed) }
-                do {
+                let result = Result { () throws -> [FileItem] in
                     switch loc {
-                    case .folder(let url): return (loc, watch, .success(try Loader.list(url, countChildren: false)))
-                    case .recent: return (loc, watch, .success(Loader.recent()))
-                    case .starred:
-                        return (loc, watch, .success(starred.compactMap { FileItem(url: URL(fileURLWithPath: $0), countChildren: count) }))
-                    case .otherLocations: return (loc, watch, .success([]))
+                    case .folder(let url): return try Loader.list(url, countChildren: false)
+                    case .recent: return Loader.recent()
+                    case .starred: return starred.compactMap { FileItem(url: URL(fileURLWithPath: $0), countChildren: count) }
+                    case .otherLocations: return []
                     }
-                } catch {
-                    return (loc, watch, .failure(error))
                 }
+                return (loc, watch, result)
             }.value
             guard let self, !Task.isCancelled, asked == self.location else { watch?.cancel(); return }
             if let watch {
@@ -249,6 +251,7 @@ final class TabModel: Identifiable {
                 self.watchedPath = loc.folderURL?.path
             }
             if loc != asked {   // a link: the tab moves to the real folder, without a history step
+                if self.backStack.last == loc { self.backStack.removeLast() }   // a link to the folder it came from
                 self.location = loc
                 self.followTrail()
             }
@@ -944,12 +947,14 @@ final class TabModel: Identifiable {
         }
     }
 
-    /// An archive that holds just one folder (most do) unpacks as that folder, under `out`'s name, instead of inside
-    /// a second folder: "proj/readme.txt", not "proj/proj/readme.txt". Anything else is left as it is.
+    /// An archive that holds just one folder of its own name (most do) unpacks as that folder, not inside a second
+    /// one: "proj/readme.txt", not "proj/proj/readme.txt". Anything else is left as it is: an app ("Foo.app" in
+    /// "Foo") or a folder of another name would lose its name.
     nonisolated static func unwrapSingleFolder(_ out: URL) {
         let fm = FileManager.default
         guard let inside = try? fm.contentsOfDirectory(at: out, includingPropertiesForKeys: nil), inside.count == 1,
-              let only = inside.first, (try? only.resourceValues(forKeys: [.fileResourceTypeKey]))?.fileResourceType == .directory
+              let only = inside.first, only.lastPathComponent == out.lastPathComponent,
+              (try? only.resourceValues(forKeys: [.fileResourceTypeKey]))?.fileResourceType == .directory
         else { return }
         let tmp = out.deletingLastPathComponent().appendingPathComponent(".MacXplorer-\(UUID().uuidString)")
         guard (try? fm.moveItem(at: out, to: tmp)) != nil else { return }
