@@ -177,6 +177,210 @@ import Testing
         #expect(!fm.fileExists(atPath: dest.appendingPathComponent("src/b.txt").path))
     }
 
+    /// A copied app must still end in ".app" to open; a plain folder with a dot in its name has no ending to keep.
+    @Test func copiedAppStaysAnApp() throws {
+        defer { try? fm.removeItem(at: root) }
+        let app = dest.appendingPathComponent("Foo.app"), folder = dest.appendingPathComponent("v1.2")
+        for u in [app, folder] { try fm.createDirectory(at: u, withIntermediateDirectories: true) }
+        #expect(run([app, folder], to: dest).pairs.map(\.1.lastPathComponent) == ["Foo (copy).app", "v1.2 (copy)"])
+    }
+
+    /// A file that can't be read is reported and the rest is still copied. A move keeps the original of that file.
+    @Test func unreadableFileDoesNotStopTheRest() throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        let bad = src.appendingPathComponent("bad.txt")
+        try Data("bad".utf8).write(to: bad)
+        #expect(chmod(bad.path, 0) == 0)
+
+        let copy = run([src], to: dest)
+        #expect(copy.errors.count == 1 && copy.errors[0].contains("“bad.txt”"))
+        #expect(try fm.subpathsOfDirectory(atPath: dest.path).sorted() == ["src", "src/link", "src/sub", "src/sub/a.txt"])
+
+        let move = run([src], to: mount, move: true)
+        #expect(move.errors.count == 2)   // couldn't read bad.txt; source not fully removed
+        #expect(try String(contentsOf: mount.appendingPathComponent("src/sub/a.txt"), encoding: .utf8) == "hello")
+        #expect(try fm.subpathsOfDirectory(atPath: src.path) == ["bad.txt"])
+        #expect(chmod(bad.path, 0o644) == 0)
+        #expect(try String(contentsOf: bad, encoding: .utf8) == "bad")
+    }
+
+    /// A copy that can't fit is refused before anything is written.
+    @Test func refusesCopyThatDoesNotFit() throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        for i in 0..<10 { try Data(count: 4_000_000).write(to: src.appendingPathComponent("f\(i).bin")) }
+        let counter = ProgressCounter()
+        let r = TransferEngine.run(sources: [src], dest: mount, move: true, control: OperationControl(), counter: counter)
+        #expect(r.pairs.isEmpty && r.errors.count == 1 && counter.snapshot.bytes == 0)
+        #expect(!FileNaming.occupied(mount.appendingPathComponent("src").path))
+    }
+
+    /// When something else fills the disk during a copy, no other file can do better, so the unfinished item is removed
+    /// instead of skipping file by file.
+    @Test func fullDiskStopsTheItem() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        for i in 0..<500 { try Data(count: 20_000).write(to: src.appendingPathComponent("f\(i).bin")) }
+        let control = OperationControl(), counter = ProgressCounter(), sources = [src]
+        let move = Task.detached {
+            TransferEngine.run(sources: sources, dest: mount, move: true, control: control, counter: counter)
+        }
+        for _ in 0..<50_000 where counter.snapshot.files < 5 { usleep(100) }
+        control.pause()
+        #expect(Shell.run("/bin/dd", ["if=/dev/zero", "of=\(mount.path)/filler", "bs=4k"]).status != 0)   // until it's full
+        control.resume()
+        let r = await move.value
+        #expect(r.pairs.isEmpty && r.errors.count == 1)
+        #expect(!FileNaming.occupied(mount.appendingPathComponent("src").path))
+        #expect(try fm.contentsOfDirectory(atPath: src.path).count == 502)   // nothing was taken from the source
+    }
+
+    /// Stop removes the unfinished copy, locked files in it too. The originals keep their lock.
+    @Test func stopRemovesLockedCopies() async throws {
+        defer { try? fm.removeItem(at: root) }
+        for i in 0..<2000 { try Data("x".utf8).write(to: src.appendingPathComponent("f\(i).txt")) }
+        let locked = (0..<2000).filter { $0 % 100 == 0 }.map { src.path + "/f\($0).txt" }
+        for f in locked { #expect(chflags(f, UInt32(UF_IMMUTABLE)) == 0) }
+        defer { for f in locked { chflags(f, 0) } }
+        let control = OperationControl(), counter = ProgressCounter(), sources = [src], to = dest
+        let copy = Task.detached {
+            TransferEngine.run(sources: sources, dest: to, move: false, control: control, counter: counter)
+        }
+        for _ in 0..<50_000 where counter.snapshot.files < 1000 { usleep(100) }
+        control.cancel()
+        #expect(await copy.value.pairs.isEmpty)
+        #expect(try fm.contentsOfDirectory(atPath: dest.path).isEmpty)
+        #expect(chmod(locked[0], 0o600) != 0)   // still locked
+    }
+
+    /// While a copy runs, the Mac is asked to stay awake; not while it's paused or after it ends.
+    @MainActor @Test func copyKeepsTheMacAwake() async throws {
+        defer { try? fm.removeItem(at: root) }
+        _ = NSApplication.shared
+        let op = FileOperation(sources: [src], destination: dest, move: false)
+        op.control.pause()   // holds the worker, so the copy can't end during the check
+        op.start()
+        let ours = "pid \(ProcessInfo.processInfo.processIdentifier)("
+        #expect(Shell.run("/usr/bin/pmset", ["-g", "assertions"]).output.split(separator: "\n").contains { $0.contains(ours) && $0.contains("Copying files") })
+        op.pause()
+        #expect(op.activity == nil)
+        op.resume()
+        #expect(op.activity != nil)
+        try await waitFor("the copy") { op.phase == .finished }
+        #expect(op.activity == nil)
+    }
+
+    /// Paused copies, more than there are processor cores, don't hold up other background work such as loading folders.
+    @MainActor @Test func pausedCopiesLeaveFoldersLoading() async throws {
+        defer { try? fm.removeItem(at: root) }
+        _ = NSApplication.shared
+        let ops = (0..<ProcessInfo.processInfo.activeProcessorCount + 2).map { _ in FileOperation(sources: [src], destination: dest, move: false) }
+        let controls = ops.map(\.control), start = Date()
+        for op in ops { op.control.pause(); op.start() }
+        defer { ops.forEach { $0.cancel() } }
+        // If they do, waitFor can't time out either: let the copies go, so that this fails instead of hanging.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { controls.forEach { $0.cancel() } }
+        let tab = TabModel(location: .folder(src), window: nil)
+        tab.start()
+        defer { tab.close() }
+        try await waitFor("the folder") { !tab.items.isEmpty }
+        #expect(Date().timeIntervalSince(start) < 5)
+    }
+
+    /// Compressing several items keeps Finder tags, packs links as links, and leaves no temporary copies behind.
+    @MainActor @Test func compressingSeveralKeepsTags() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let tag = "com.apple.metadata:_kMDItemUserTags", a = src.appendingPathComponent("-m"), locked = src.appendingPathComponent("sub/a.txt")
+        try Data("m".utf8).write(to: a)
+        #expect(setxattr(a.path, tag, "red", 3, 0, 0) == 0)
+        #expect(chflags(locked.path, UInt32(UF_IMMUTABLE)) == 0)
+        defer { chflags(locked.path, 0) }
+        let tab = TabModel(location: .folder(src), window: nil), zip = src.appendingPathComponent("Archive.zip")
+        tab.compress([a, src.appendingPathComponent("sub"), src.appendingPathComponent("link")])
+        try await waitFor("the archive") { fm.fileExists(atPath: zip.path) }
+        #expect(Shell.run("/usr/bin/ditto", ["-x", "-k", zip.path, dest.path]).status == 0)
+        #expect(try fm.subpathsOfDirectory(atPath: dest.path).sorted() == ["-m", "link", "sub", "sub/a.txt"])
+        #expect(getxattr(dest.path + "/-m", tag, nil, 0, 0, 0) == 3)
+        #expect(try fm.destinationOfSymbolicLink(atPath: dest.path + "/link") == "sub/a.txt")
+    }
+
+    /// Changes in the folder don't restart a running search over and over: it finishes, then runs once more.
+    @MainActor @Test func searchFinishesInABusyFolder() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let tab = TabModel(location: .folder(src), window: nil)
+        tab.start()
+        defer { tab.close() }
+        tab.beginSearch(with: "a.txt")
+        let busy = Task { while !Task.isCancelled { tab.reload(); try? await Task.sleep(for: .milliseconds(50)) } }
+        defer { busy.cancel() }
+        try await waitFor("the result") { tab.searchResults.map(\.name) == ["a.txt"] }
+    }
+
+    /// Showing hidden files during a search finds them, and a search that hit its limit says so.
+    @MainActor @Test func searchShowsWhatItLeavesOut() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let lib = Library.shared, saved = lib.showHidden
+        defer { lib.showHidden = saved }
+        lib.showHidden = false
+        try Data().write(to: src.appendingPathComponent(".hidden-one"))
+        for i in 0..<Loader.searchLimit(fullText: false) { try Data().write(to: src.appendingPathComponent("many\(i)")) }
+        let tab = TabModel(location: .folder(src), window: nil)
+        tab.start()
+        defer { tab.close() }
+        tab.beginSearch(with: "one")
+        try await waitFor("the first search") { !tab.isSearching }
+        #expect(tab.displayedItems.isEmpty && tab.searchCount == "0 results")
+        lib.showHidden = true
+        try await waitFor("the hidden file") { tab.displayedItems.map(\.name) == [".hidden-one"] }
+        #expect(tab.searchCount == "1 result")
+        tab.searchText = "many"
+        try await waitFor("the limit") { tab.searchCount.contains("stopped at the first") }
+    }
+
+    /// A typed location that is slow to answer doesn't pull the tab away once it was given up with Escape.
+    @MainActor @Test func givenUpLocationStaysPut() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let tab = TabModel(location: .folder(dest), window: nil)
+        defer { tab.close() }
+        tab.beginLocationEdit()
+        tab.locationText = src.path
+        tab.commitLocation()
+        tab.editingLocation = false   // Escape
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(tab.location == .folder(dest))
+    }
+
+    /// A folder deleted and made again keeps its path. The tab shows it when it comes back, and what is added later.
+    @MainActor @Test func folderMadeAgainKeepsUpdating() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let tab = TabModel(location: .folder(dest), window: nil)
+        tab.start()
+        defer { tab.close() }
+        try await waitFor("the folder") { !tab.isLoading }
+        try fm.removeItem(at: dest)
+        try await waitFor("the missing folder") { tab.errorMessage != nil }
+        try fm.createDirectory(at: dest, withIntermediateDirectories: false)
+        try await waitFor("the folder's return") { tab.errorMessage == nil && !tab.isLoading }
+        for name in ["one.txt", "two.txt"] {
+            try Data().write(to: dest.appendingPathComponent(name))
+            try await waitFor(name) { tab.items.contains { $0.name == name } }
+        }
+    }
+
+    /// An alert doesn't scroll, so a long list of errors is cut before it pushes the OK button off the screen.
+    @MainActor @Test func longErrorListIsCut() {
+        let model = WindowModel(location: .home)
+        model.showError((1...60).map { "f\($0): failed" }.joined(separator: "\n"))
+        #expect(model.errorMessage?.split(separator: "\n").count == 11)
+        #expect(model.errorMessage?.hasSuffix("…and 50 more.") == true)
+        model.showError("one\ntwo")
+        #expect(model.errorMessage == "one\ntwo")
+    }
+
     @Test func unreadableFolderIsReported() throws {
         defer { try? fm.removeItem(at: root) }
         let locked = src.appendingPathComponent("sub")
@@ -267,8 +471,11 @@ import Testing
             Set((try? fm.contentsOfDirectory(atPath: dest.path)) ?? []) == ["note.txt", "Link to a.txt"]
                 && fm.fileExists(atPath: src.appendingPathComponent("sub/a.zip").path)
         }
+        // A single file is stored by its own name, without the folder it's in.
+        #expect(Shell.run("/usr/bin/unzip", ["-Z1", src.path + "/sub/a.zip"]).output.hasPrefix("a.txt\n"))
         tab.createFolder(named: "note.txt")
         try await waitFor("the name-in-use error") { model.errorMessage != nil }
+        tab.beginLocationEdit()
         tab.locationText = src.path
         tab.commitLocation()
         try await waitFor("the typed folder") { tab.location == .folder(src) }

@@ -25,7 +25,7 @@ Press **⌘?** in the app to see every keyboard shortcut.
 
 1. Download `MacXplorer-<version>.dmg` from the [Releases](https://github.com/binnih/macxplorer/releases) page and open it.
 2. Drag **MacXplorer** onto **Applications**.
-3. The first time, right-click MacXplorer in Applications, choose **Open**, then confirm. The app isn't signed with an Apple Developer ID yet, so macOS asks once.
+3. Open MacXplorer from Applications. The first time, macOS blocks it, because the app isn't signed with an Apple Developer ID yet. Close the message, go to **System Settings › Privacy & Security**, scroll down and click **Open Anyway**, then confirm.
 
 **Requirements:** macOS 15 or later on an Apple Silicon Mac.
 
@@ -63,6 +63,8 @@ Sources/MacXplorer/
 ```
 
 ## Releasing a new version
+
+Once, before the first release: make a signing certificate, so that an update keeps the Full Disk Access people gave the app. In **Keychain Access**, choose **Certificate Assistant › Create a Certificate…**, name it `MacXplorer Signing`, and pick **Self-Signed Root** and **Code Signing**. `build.sh` finds it by that name. Keep a backup (export it as a .p12 file): with a new certificate, everyone has to allow access again.
 
 1. Update `CFBundleShortVersionString` (and `CFBundleVersion`) in `Resources/Info.plist`.
 2. Run `./build.sh --dmg`.

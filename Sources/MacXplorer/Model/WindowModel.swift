@@ -163,7 +163,11 @@ final class WindowModel {
         properties = PropertiesRequest(urls: list)
     }
 
-    func showError(_ message: String) { errorMessage = message }
+    /// Only the first lines: an alert doesn't scroll, so one line for each of 60 files would push OK off the screen.
+    func showError(_ message: String) {
+        let lines = message.split(separator: "\n")
+        errorMessage = lines.count <= 10 ? message : lines.prefix(10).joined(separator: "\n") + "\n…and \(lines.count - 10) more."
+    }
 
     /// Pops the progress panel open if a copy is still going after a moment (quick copies stay quiet).
     func operationStarted(_ op: FileOperation) {

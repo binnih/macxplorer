@@ -412,9 +412,13 @@ enum Loader {
         return Array(found.sorted { $0.1 > $1.1 }.prefix(limit))
     }
 
+    /// Where a search stops, so that a word found everywhere doesn't fill the memory.
+    static func searchLimit(fullText: Bool) -> Int { fullText ? 1000 : 2000 }
+
     static func search(root: URL, query: String, showHidden: Bool, fullText: Bool,
                        isCancelled: () -> Bool) -> [FileItem] {
         var out: [FileItem] = []
+        let limit = searchLimit(fullText: fullText)
         if fullText {
             // mdfind reads a query starting with "-" as an option and finds nothing. Spotlight ignores the dash in
             // words anyway, so "-verbose" searches for "verbose"; a dash later on still leaves a word out.
@@ -422,7 +426,7 @@ enum Loader {
             guard !words.isEmpty else { return [] }
             let r = Shell.run("/usr/bin/mdfind", ["-onlyin", root.path, words])
             for line in r.output.split(separator: "\n") where line.hasPrefix("/") {
-                if isCancelled() || out.count >= 1000 { break }
+                if isCancelled() || out.count >= limit { break }
                 guard let i = FileItem(url: URL(fileURLWithPath: String(line))) else { continue }
                 if !showHidden && i.isHidden { continue }
                 out.append(i)
@@ -437,7 +441,7 @@ enum Loader {
         else { return [] }
         let terms = query.split(separator: " ").map(String.init)
         while let u = e.nextObject() as? URL {
-            if isCancelled() || out.count >= 2000 { break }
+            if isCancelled() || out.count >= limit { break }
             let name = u.lastPathComponent
             if terms.allSatisfy({ name.localizedStandardContains($0) }), let i = FileItem(url: u) {
                 out.append(i)

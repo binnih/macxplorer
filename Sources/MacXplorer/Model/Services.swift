@@ -374,10 +374,13 @@ final class IconCache {
             || path.contains("/Library/CloudStorage/") || path.contains("/Library/Mobile Documents/")
     }
 
+    /// Icons are kept per modified date: an app shown while it was still being copied has a “can’t be opened” icon.
+    private func key(_ url: URL, _ modified: Date?) -> NSString { "\(url.path)#\(modified?.timeIntervalSince1970 ?? 0)" as NSString }
+
     /// The icon already known for `url`, or for a local file the real icon now.
     /// For a slow location this returns nil without touching the disk; use `generic` and `load`.
-    func cachedIcon(for url: URL) -> NSImage? {
-        let key = url.path as NSString
+    func cachedIcon(for url: URL, modified: Date?) -> NSImage? {
+        let key = key(url, modified)
         if let i = icons.object(forKey: key) { return i }
         guard !Self.isSlowPath(url.path) else { return nil }
         let i = NSWorkspace.shared.icon(forFile: url.path)
@@ -395,8 +398,8 @@ final class IconCache {
     }
 
     /// Loads the real icon off the main thread.
-    func load(_ url: URL) async -> NSImage? {
-        let key = url.path as NSString
+    func load(_ url: URL, modified: Date?) async -> NSImage? {
+        let key = key(url, modified)
         if let i = icons.object(forKey: key) { return i }
         let path = url.path
         let cancelled = OSAllocatedUnfairLock(initialState: false)
@@ -485,12 +488,17 @@ enum Actions {
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
-    static func openApps(for url: URL) -> [URL] {
+    /// The apps that open `item`, and the one that does by default. On a slow drive only its type is looked at: asking
+    /// about the file itself reads it, so a share that stopped answering would freeze the window.
+    static func openApps(for item: FileItem) -> (apps: [URL], standard: URL?) {
+        let ws = NSWorkspace.shared, type = item.contentType ?? .data
+        let slow = IconCache.isSlowPath(item.url.path)
         var seen = Set<String>()
-        return NSWorkspace.shared.urlsForApplications(toOpen: url).filter { app in
+        let apps = (slow ? ws.urlsForApplications(toOpen: type) : ws.urlsForApplications(toOpen: item.url)).filter { app in
             let name = FileManager.default.displayName(atPath: app.path)
             return seen.insert(name).inserted
-        }.prefix(25).map { $0 }
+        }
+        return (Array(apps.prefix(25)), slow ? ws.urlForApplication(toOpen: type) : ws.urlForApplication(toOpen: item.url))
     }
 }
 

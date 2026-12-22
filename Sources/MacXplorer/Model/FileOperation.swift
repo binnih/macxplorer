@@ -109,15 +109,18 @@ enum TransferEngine {
                 result.errors.append("You cannot \(move ? "move" : "copy") “\(src.lastPathComponent)” into itself.")
                 continue
             }
-            let type = (try? src.resourceValues(forKeys: [.fileResourceTypeKey]))?.fileResourceType
+            let values = try? src.resourceValues(forKeys: [.fileResourceTypeKey, .isPackageKey])
+            let type = values?.fileResourceType
             let isLink = type == .symbolicLink
             var isDir: ObjCBool = false
             guard isLink || fm.fileExists(atPath: src.path, isDirectory: &isDir) else {
                 result.errors.append("“\(src.lastPathComponent)” no longer exists.")
                 continue
             }
+            // An app, or a document that is really a folder, keeps its ending like a file: "Foo (copy).app".
+            let plainFolder = isDir.boolValue && !isLink && values?.isPackage != true
             let target = FileNaming.unique(dest.appendingPathComponent(src.lastPathComponent),
-                                           isDirectory: isDir.boolValue && !isLink, copy: !move, taken: planned)
+                                           isDirectory: plainFolder, copy: !move, taken: planned)
             planned.insert(target.path)
             counter.update { $0.current = src.lastPathComponent }
 
@@ -138,6 +141,10 @@ enum TransferEngine {
             }
             items.append(Item(src: src, target: target, rename: false, entries: entries))
         }
+        if let shortage = shortage(items, dest) {
+            result.errors.append(shortage)
+            return result
+        }
         counter.update { $0.preparing = false }
 
         // 2. Execute, one top-level item at a time.
@@ -155,9 +162,11 @@ enum TransferEngine {
                 continue
             }
             var stamps: [String: Stamp]? = move ? [:] : nil
-            switch copyTree(item, stamps: &stamps, control: control, counter: counter) {
+            var skipped: [String: String] = [:]
+            switch copyTree(item, stamps: &stamps, skipped: &skipped, control: control, counter: counter) {
             case .done:
-                if let stamps, !removeCopied(item, stamps) {
+                result.errors += skipped.values.filter { !$0.isEmpty }.sorted()
+                if let stamps, !removeCopied(item, stamps, skipped: skipped) {
                     result.errors.append("Moved “\(item.src.lastPathComponent)”, but some items weren’t copied, were changed during the move or couldn’t be removed, and were left in the original location.")
                 }
                 result.pairs.append((item.src, item.target))
@@ -169,6 +178,25 @@ enum TransferEngine {
             }
         }
         return result
+    }
+
+    /// Why `items` don't fit on the disk `dest` is on, or nil if they do. Said up front, since otherwise the copy runs
+    /// until the disk is full and is then removed.
+    private static func shortage(_ items: [Item], _ dest: URL) -> String? {
+        let needed = items.flatMap(\.entries).reduce(Int64(0)) { sum, entry in
+            if case .file(let size) = entry.kind { return sum + size }
+            return sum
+        }
+        // No free space at all is also what a share says that doesn't know.
+        guard let v = try? dest.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeSupportsFileCloningKey, .volumeLocalizedNameKey]),
+              let free = v.volumeAvailableCapacity, free > 0, needed > free else { return nil }
+        // Copies on one APFS disk are clones, which take no space.
+        if v.volumeSupportsFileCloning == true, items.contains(where: { Loader.sameVolume($0.src, dest) }) { return nil }
+        // Counts what macOS can clear by itself, such as caches. Asked last, because it can take a moment.
+        let clearable = (try? dest.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
+        let most = max(Int64(free), clearable ?? 0)
+        guard needed > most else { return nil }
+        return "There isn’t enough free space on “\(v.volumeLocalizedName ?? dest.lastPathComponent)”: \(Fmt.bytes(needed)) needed, \(Fmt.bytes(most)) free."
     }
 
     private static func enumerate(_ src: URL, isDir: Bool, isLink: Bool,
@@ -218,8 +246,10 @@ enum TransferEngine {
         return out
     }
 
-    /// `stamps`, if given, gets each file's stamp from just before it was copied, by relative path.
-    private static func copyTree(_ item: Item, stamps: inout [String: Stamp]?,
+    /// `stamps`, if given, gets each file's stamp from just before it was copied, by relative path. Anything inside the
+    /// item that can't be copied goes in `skipped` with its error, and the rest is still copied; what is in a skipped
+    /// folder is skipped too, with an empty error, since the folder's own says it.
+    private static func copyTree(_ item: Item, stamps: inout [String: Stamp]?, skipped: inout [String: String],
                                  control: OperationControl, counter: ProgressCounter) -> Outcome {
         let fm = FileManager.default
         let local = isLocalVolume(item.target.deletingLastPathComponent())
@@ -227,13 +257,18 @@ enum TransferEngine {
         // Until our top-level item exists, whatever is there isn't ours to remove.
         var created = false
         func removingPartial(_ outcome: Outcome) -> Outcome {
-            if created { try? fm.removeItem(at: item.target) }
+            if created, (try? fm.removeItem(at: item.target)) == nil {
+                // Locked files are copied with their lock and can't be deleted. This is our own copy, so unlock it.
+                for entry in item.entries { lchflags(item.target.path + (entry.rel.isEmpty ? "" : "/" + entry.rel), 0) }
+                try? fm.removeItem(at: item.target)
+            }
             return outcome
         }
         for entry in item.entries {
             guard control.checkpoint() else { return removingPartial(.cancelled) }
             let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
             let d = entry.rel.isEmpty ? item.target : item.target.appendingPathComponent(entry.rel)
+            if skipped[(entry.rel as NSString).deletingLastPathComponent] != nil { skipped[entry.rel] = ""; continue }
             do {
                 switch entry.kind {
                 case .dir:
@@ -253,11 +288,17 @@ enum TransferEngine {
                 }
                 created = true
             } catch {
-                return removingPartial(.failed("\(s.lastPathComponent): \(error.localizedDescription)"))
+                // The item itself failed, the disk is full or a drive is gone: going on can't work.
+                let e = error as NSError
+                let full = e.domain == NSPOSIXErrorDomain && [ENOSPC, EDQUOT].contains(Int32(e.code))
+                if entry.rel.isEmpty || full || !FileNaming.occupied(item.src.path) || !FileNaming.occupied(item.target.path) {
+                    return removingPartial(.failed("\(s.lastPathComponent): \(error.localizedDescription)"))
+                }
+                skipped[entry.rel] = "“\(s.lastPathComponent)” wasn’t copied: \(error.localizedDescription)"
             }
         }
         // Folder permissions and dates last, so writing their contents doesn't bump them.
-        for entry in item.entries.reversed() {
+        for entry in item.entries.reversed() where skipped[entry.rel] == nil {
             if case .dir = entry.kind {
                 let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
                 let d = entry.rel.isEmpty ? item.target : item.target.appendingPathComponent(entry.rel)
@@ -268,11 +309,11 @@ enum TransferEngine {
     }
 
     /// After copying between volumes for a move, removes only what was copied, deepest first. Anything the copy
-    /// didn't include (sockets, pipes, files added or saved again during the move) stays, along with the folders
-    /// holding it. Returns false if anything was left behind.
-    private static func removeCopied(_ item: Item, _ stamps: [String: Stamp]) -> Bool {
-        var clean = true
-        for entry in item.entries.reversed() {
+    /// didn't include (`skipped`, sockets, pipes, files added or saved again during the move) stays, along with the
+    /// folders holding it. Returns false if anything was left behind.
+    private static func removeCopied(_ item: Item, _ stamps: [String: Stamp], skipped: [String: String]) -> Bool {
+        var clean = skipped.isEmpty
+        for entry in item.entries.reversed() where skipped[entry.rel] == nil {
             let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
             switch entry.kind {
             case .dir:
@@ -459,6 +500,7 @@ final class FileOperation: Identifiable {
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var lastBytes: Int64 = 0
     @ObservationIgnored private var lastTick = Date()
+    @ObservationIgnored private(set) var activity: NSObjectProtocol?
 
     init(sources: [URL], destination: URL, move: Bool) {
         self.sources = sources
@@ -550,15 +592,27 @@ final class FileOperation: Identifiable {
         timer = t
         let sources = self.sources, dest = destination, move = self.move
         let control = self.control, counter = self.counter
-        Task.detached(priority: .userInitiated) { [weak self] in
+        keepAwake(true)
+        // A thread of its own: a copy, even a paused one, would hold one of the few that Swift tasks share, and with
+        // enough copies no folder could load anymore.
+        let worker = Thread { [weak self] in
             let result = TransferEngine.run(sources: sources, dest: dest, move: move, control: control, counter: counter)
-            await MainActor.run { self?.finish(result) }
+            Task { @MainActor in self?.finish(result) }
         }
+        worker.qualityOfService = .userInitiated
+        worker.start()
+    }
+
+    /// While on, the Mac doesn't go to sleep by itself and macOS doesn't slow MacXplorer down in the background.
+    private func keepAwake(_ on: Bool) {
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = on ? ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Copying files") : nil
     }
 
     func pause() {
         guard phase == .running || phase == .preparing else { return }
         control.pause()
+        keepAwake(false)
         phase = .paused
         bytesPerSecond = 0
     }
@@ -566,6 +620,7 @@ final class FileOperation: Identifiable {
     func resume() {
         guard phase == .paused else { return }
         control.resume()
+        keepAwake(true)
         phase = counter.snapshot.preparing ? .preparing : .running
         lastTick = Date()
         lastBytes = doneBytes
@@ -599,6 +654,7 @@ final class FileOperation: Identifiable {
         tick()
         timer?.invalidate()
         timer = nil
+        keepAwake(false)
         endDate = Date()
         completed = result.pairs
         errors = result.errors

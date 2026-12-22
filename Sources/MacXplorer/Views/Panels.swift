@@ -147,6 +147,8 @@ struct GeneralPane: View {
 struct PermissionsPane: View {
     let url: URL
     @State private var perms = 0
+    /// Until the real permissions are known, a change would start from none and take away read and write access.
+    @State private var loaded = false
     @State private var owner = "—"
     @State private var group = "—"
     @State private var isDir = false
@@ -192,7 +194,7 @@ struct PermissionsPane: View {
             }
         }
         .formStyle(.grouped)
-        .disabled(linkTarget != nil || applying)
+        .disabled(!loaded || linkTarget != nil || applying)
         .task { await load() }
     }
 
@@ -228,13 +230,14 @@ struct PermissionsPane: View {
         }
         linkTarget = target
         guard let info else {
-            if target != nil { error = "The original item can’t be found." }
+            error = target != nil ? "The original item can’t be found." : "The permissions can’t be read."
             return
         }
         perms = info.perms
         owner = info.owner ?? "—"
         group = info.group ?? "—"
         isDir = info.isDir
+        loaded = true
     }
 
     private func apply(_ p: Int) {

@@ -524,7 +524,7 @@ struct SearchFilterBar: View {
             }
             Spacer()
             if tab.isShowingSearchResults && !tab.isSearching {
-                Text("\(tab.displayedItems.count) result\(tab.displayedItems.count == 1 ? "" : "s")")
+                Text(tab.searchCount)
                     .foregroundStyle(.secondary)
             }
         }
@@ -633,7 +633,10 @@ struct DialogsModifier: ViewModifier {
                 Button("Empty Trash", role: .destructive) { model.activeTab.emptyTrash() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("All items in the Trash will be permanently deleted.")
+                // Other drives have their own trash, which is emptied too but isn't listed in the Trash.
+                let others = Volumes.shared.list.filter { !$0.isRoot }.map(\.name).joined(separator: ", ")
+                Text("All items in the Trash will be permanently deleted."
+                     + (others.isEmpty ? "" : " So will items trashed on other drives, which aren’t shown in the Trash: \(others)."))
             }
             .alert("Oops! Something went wrong.",
                    isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {

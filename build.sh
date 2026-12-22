@@ -14,7 +14,13 @@ cp .build/release/MacXplorer "$APP/Contents/MacOS/MacXplorer"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 # Hardened runtime stops other programs injecting code into the app (and borrowing its Full Disk Access).
-codesign --force --options runtime --entitlements Resources/MacXplorer.entitlements --sign - "$APP" >/dev/null
+# The same certificate each time makes macOS see an update as the same app, so Full Disk Access stays on.
+CERT="MacXplorer Signing"
+if ! security find-identity -p codesigning | grep "\"$CERT\"" >/dev/null; then
+    echo "No \"$CERT\" certificate found: signing without one, so users must allow Full Disk Access again (see README)."
+    CERT="-"
+fi
+codesign --force --options runtime --entitlements Resources/MacXplorer.entitlements --sign "$CERT" "$APP" >/dev/null
 
 echo "Built $APP"
 for arg in "$@"; do

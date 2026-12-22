@@ -40,7 +40,7 @@ struct SidebarView: View {
             if !lib.bookmarks.isEmpty {
                 Section("Bookmarks") {
                     ForEach(lib.bookmarks, id: \.self) { path in
-                        let url = URL(fileURLWithPath: path)
+                        let url = URL(fileURLWithPath: path, isDirectory: true)   // without isDirectory, it asks the disk
                         SidebarRow(loc: .folder(url), title: url.lastPathComponent, icon: "bookmark",
                                    model: model, tab: tab, bookmark: path)
                             .tag(Location.folder(url))

@@ -42,8 +42,12 @@ final class TabModel: Identifiable {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var watcher: DispatchSourceFileSystemObject?
-    @ObservationIgnored private var watchedPath: String?
     @ObservationIgnored private var reloadWork: DispatchWorkItem?
+    /// How long the last load took, in seconds.
+    @ObservationIgnored private var loadTime = 0.0
+    /// Something changed while a search was running: search once more when it's done.
+    @ObservationIgnored private var searchAgain = false
+    @ObservationIgnored private var searchedHidden = false
     @ObservationIgnored private var pendingSelection: Set<String>?
     @ObservationIgnored private var observer: NSObjectProtocol?
     @ObservationIgnored private var started = false
@@ -88,6 +92,8 @@ final class TabModel: Identifiable {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if all || (starred && self.location == .starred) { self.reload() } else { self.rebuild() }
+                // A search leaves hidden files out, so they must be searched for once they are to be shown.
+                if self.isShowingSearchResults && Library.shared.showHidden && !self.searchedHidden { self.runSearch() }
             }
         }
         reload()
@@ -206,6 +212,10 @@ final class TabModel: Identifiable {
         displayedItems = []
         pendingSelection = select.isEmpty ? nil : Set(select.map(\.path))
         stopWatching()
+        // The pause after a slow load belongs to the folder just left.
+        reloadWork?.cancel()
+        reloadWork = nil
+        loadTime = 0
         reload()
     }
 
@@ -228,16 +238,20 @@ final class TabModel: Identifiable {
         let asked = location
         let starred = Array(Library.shared.starred)
         let count = Library.shared.countFolderItems
-        let watching = watchedPath
         let changed: @Sendable () -> Void = { [weak self] in Task { @MainActor in self?.scheduleReload() } }
         loadTask?.cancel()
         isLoading = true
+        let start = Date()
         loadTask = Task { [weak self] in
             let (loc, watch, result) = await Task.detached(priority: .userInitiated) {
                 () -> (Location, DispatchSourceFileSystemObject?, Result<[FileItem], Error>) in
                 let loc = asked.resolvingLinks
-                // Watched before it's listed, so a change made meanwhile isn't missed.
-                let watch = loc.folderURL.flatMap { $0.path == watching ? nil : Self.watch($0, changed: changed) }
+                // Watched before it's listed, so a change made meanwhile isn't missed. Anew on every reload: a folder
+                // deleted and made again keeps its path, but the old watch doesn't see it. While it's gone, its parent
+                // is watched for its return.
+                let watch = loc.folderURL.flatMap {
+                    Self.watch($0, changed: changed) ?? Self.watch($0.deletingLastPathComponent(), changed: changed)
+                }
                 let result = Result { () throws -> [FileItem] in
                     switch loc {
                     case .folder(let url): return try Loader.list(url, countChildren: false)
@@ -249,11 +263,8 @@ final class TabModel: Identifiable {
                 return (loc, watch, result)
             }.value
             guard let self, !Task.isCancelled, asked == self.location else { watch?.cancel(); return }
-            if let watch {
-                self.stopWatching()
-                self.watcher = watch
-                self.watchedPath = loc.folderURL?.path
-            }
+            self.stopWatching()
+            self.watcher = watch
             if loc != asked {   // a link: the tab moves to the real folder, without a history step
                 if self.backStack.last == loc { self.backStack.removeLast() }   // a link to the folder it came from
                 self.location = loc
@@ -272,7 +283,11 @@ final class TabModel: Identifiable {
             if count, case .success(let list) = result, list.contains(where: \.isDirectory) {
                 self.fillChildCounts(list, for: loc)
             }
-            if self.isShowingSearchResults { self.runSearch() }
+            // Restarting a running search on every change would never let it finish in a busy folder.
+            if self.isShowingSearchResults {
+                if self.isSearching { self.searchAgain = true } else { self.runSearch() }
+            }
+            self.loadTime = Date().timeIntervalSince(start)
             if let p = self.pendingSelection {
                 self.pendingSelection = nil
                 self.applySelection(p)
@@ -320,19 +335,27 @@ final class TabModel: Identifiable {
         return e.localizedDescription
     }
 
+    /// Reloads soon, after a change in the folder. In a folder that keeps changing, a load that is still running is
+    /// left to finish first, and one that took long is followed by a pause of the same length.
     func scheduleReload() {
-        reloadWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.reload() } }
+        guard reloadWork == nil, !closed else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.reloadWork = nil
+                if self.isLoading { self.scheduleReload() } else { self.reload() }
+            }
+        }
         reloadWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.25, loadTime), execute: work)
     }
 
-    /// Calls `changed` when something in `url` is added, removed or renamed. Off the main thread, like its queue: on a
-    /// share, opening and closing the folder each wait on the server.
+    /// Calls `changed` when something in `url` is added, removed or renamed, or its drive is unplugged. Off the main
+    /// thread, like its queue: on a share, opening and closing the folder each wait on the server.
     private nonisolated static func watch(_ url: URL, changed: @escaping @Sendable () -> Void) -> DispatchSourceFileSystemObject? {
         let fd = Darwin.open(url.path, O_EVTONLY)
         guard fd >= 0 else { return nil }
-        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .link],
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .link, .revoke],
                                                             queue: .global(qos: .utility))
         src.setEventHandler(handler: changed)
         src.setCancelHandler { Darwin.close(fd) }
@@ -343,7 +366,6 @@ final class TabModel: Identifiable {
     private func stopWatching() {
         watcher?.cancel()
         watcher = nil
-        watchedPath = nil
     }
 
     func rebuild() {
@@ -401,6 +423,7 @@ final class TabModel: Identifiable {
 
     private func runSearch() {
         searchTask?.cancel()
+        searchAgain = false
         let q = trimmedQuery
         guard searchActive, !q.isEmpty, case .folder(let root) = location else {
             searchResults = []
@@ -411,6 +434,7 @@ final class TabModel: Identifiable {
         isSearching = true
         rebuild()   // show the previous results (or a spinner) instead of the unfiltered folder
         let hidden = Library.shared.showHidden
+        searchedHidden = hidden
         let full = fullTextSearch
         searchTask = Task.detached(priority: .userInitiated) { [weak self] in
             try? await Task.sleep(for: .milliseconds(220))
@@ -423,8 +447,15 @@ final class TabModel: Identifiable {
                 self.searchResults = results
                 self.isSearching = false
                 self.rebuild()
+                if self.searchAgain { self.runSearch() }
             }
         }
+    }
+
+    /// "12 results", and whether there may be more: a search stops at a limit, before the kind filter.
+    var searchCount: String {
+        let n = displayedItems.count, limit = Loader.searchLimit(fullText: fullTextSearch)
+        return "\(n) result\(n == 1 ? "" : "s")" + (searchResults.count < limit ? "" : ", stopped at the first \(limit.formatted()) matches")
     }
 
     // MARK: Location entry
@@ -452,8 +483,9 @@ final class TabModel: Identifiable {
             return
         }
         text = (text as NSString).expandingTildeInPath
-        if !text.hasPrefix("/"), let base = location.folderURL { text = base.appendingPathComponent(text).path }
-        let url = URL(fileURLWithPath: text).standardizedFileURL
+        // With isDirectory given, making a URL doesn't ask the disk, which could be a share that stopped answering.
+        if !text.hasPrefix("/"), let base = location.folderURL { text = base.appendingPathComponent(text, isDirectory: false).path }
+        let url = URL(fileURLWithPath: text, isDirectory: false).standardizedFileURL
         let typed = locationText
         Task {
             // Off the main thread: a path on a share that stopped answering would freeze the window.
@@ -462,6 +494,8 @@ final class TabModel: Identifiable {
                 guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return nil }
                 return isDir.boolValue && (try? url.resourceValues(forKeys: [.isPackageKey]))?.isPackage != true
             }
+            // Given up meanwhile (Escape, or another folder), or something else was typed.
+            guard editingLocation, locationText == typed else { return }
             guard let isFolder else { window?.showError("Unable to find the requested location “\(typed)”."); return }
             editingLocation = false
             if isFolder { go(to: .folder(url)) } else { go(to: .folder(url.deletingLastPathComponent()), select: [url]) }
@@ -676,7 +710,7 @@ final class TabModel: Identifiable {
                 let moves = Dictionary(grouping: moved(), by: { $0.0.deletingLastPathComponent().path }).map { dir, group in
                     Task {
                         await withCheckedContinuation { finished in
-                            tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir), move: true) { finished.resume(returning: $0) }
+                            tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir, isDirectory: true), move: true) { finished.resume(returning: $0) }
                         }
                     }
                 }
@@ -769,16 +803,19 @@ final class TabModel: Identifiable {
     func emptyTrash() {
         let trash = Location.trashURL
         guard let contents = try? FileManager.default.contentsOfDirectory(at: trash, includingPropertiesForKeys: nil) else {
-            // No direct access to ~/.Trash: ask Finder to do it.
-            var err: NSDictionary?
-            NSAppleScript(source: "tell application \"Finder\" to empty trash")?.executeAndReturnError(&err)
-            if let err { window?.showError("Couldn’t empty the Trash: \(err[NSAppleScript.errorMessage] ?? "unknown error")") }
-            reload()
+            // No direct access to ~/.Trash: ask Finder to do it. It answers only when it's done.
+            Operations.shared.running += 1
+            Task {
+                let r = await inBackground { Shell.run("/usr/bin/osascript", ["-e", "tell application \"Finder\" to empty trash"]) }
+                Operations.shared.running -= 1
+                if r.status != 0 { window?.showError("Couldn’t empty the Trash: \(r.output)") }
+                reload()
+            }
             return
         }
         // Items trashed on other drives sit in that drive's own trash. Listed off the main thread,
         // since a network drive can be slow to answer.
-        let others = Volumes.shared.list.filter { !$0.isRoot }.map { $0.url.appendingPathComponent(".Trashes/\(getuid())") }
+        let others = Volumes.shared.list.filter { !$0.isRoot }.map { $0.url.appendingPathComponent(".Trashes/\(getuid())", isDirectory: true) }
         Task {
             let more = await Task.detached {
                 others.flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
@@ -790,7 +827,8 @@ final class TabModel: Identifiable {
     // MARK: Create / rename
 
     // Rename, New Folder, New Document and Make Link touch the disk off the main thread: on a network share each
-    // call waits on the server, and one that stopped answering would freeze the window until macOS gives up.
+    // call waits on the server, and one that stopped answering would freeze the window until macOS gives up. Making a
+    // URL without isDirectory asks the disk too.
 
     /// Returns the work, which runs in the background.
     @discardableResult
@@ -798,7 +836,7 @@ final class TabModel: Identifiable {
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name != url.lastPathComponent else { return nil }
         guard !name.contains("/") else { window?.showError("File names cannot contain “/”."); return nil }
-        let dest = url.deletingLastPathComponent().appendingPathComponent(name)
+        let dest = url.deletingLastPathComponent().appendingPathComponent(name, isDirectory: false)
         // A case-only change "exists" on a case-insensitive disk; moveItem still renames it there, and on a
         // case-sensitive disk it refuses to replace the other file (rename(2) would overwrite it).
         let caseOnly = dest.path.lowercased() == url.path.lowercased()
@@ -822,7 +860,7 @@ final class TabModel: Identifiable {
         guard let dir = location.folderURL else { return }
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !name.contains("/") else { window?.showError("“\(raw)” is not a valid folder name."); return }
-        let url = dir.appendingPathComponent(name)
+        let url = dir.appendingPathComponent(name, isDirectory: true)
         Task {
             let failure = await inBackground { () -> String? in
                 if FileManager.default.fileExists(atPath: url.path) { return "A folder named “\(name)” already exists." }
@@ -886,7 +924,7 @@ final class TabModel: Identifiable {
     func compress(_ urls: [URL]) {
         guard let first = urls.first else { return }
         let dir = first.deletingLastPathComponent()
-        // zip runs inside `dir` with bare names, so items from other folders would be missed or swapped.
+        // They are packed by name from inside `dir`, so items from other folders would be missed or swapped.
         guard urls.allSatisfy({ $0.deletingLastPathComponent().path == dir.path }) else {
             window?.showError("Compress items from one folder at a time.")
             return
@@ -909,10 +947,11 @@ final class TabModel: Identifiable {
                                                                      attributes: [.posixPermissions: 0o700])) != nil ? fallback : nil) {
                 let tmp = tmpDir.appendingPathComponent(dest.lastPathComponent)
                 if urls.count == 1 {
-                    r = Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", first.path, tmp.path])
+                    // For a file, --keepParent would store the name of the folder it's in.
+                    r = Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc"] + (isDir.boolValue ? ["--keepParent"] : [])
+                                  + [first.path, tmp.path])
                 } else {
-                    // "./" keeps names that start with "-" (e.g. a file called "-m") from being read as zip options.
-                    r = Shell.run("/usr/bin/zip", ["-r", "-y", "-q", tmp.path] + urls.map { "./" + $0.lastPathComponent }, cwd: dir)
+                    r = Self.zip(urls.map(\.lastPathComponent), in: dir, to: tmp)
                 }
                 if r.status == 0 {
                     do { try FileManager.default.moveItem(at: tmp, to: dest) }
@@ -930,6 +969,27 @@ final class TabModel: Identifiable {
                 self.reload()
             }
         }
+    }
+
+    /// Packs several items of `dir`. Only ditto keeps Finder tags and resource forks, but it takes one folder, so copies
+    /// of the items are put in one. On an APFS disk those are clones, made at once and taking no space; for other
+    /// drives they go on this Mac's own disk, so a share sends each file only once.
+    private nonisolated static func zip(_ names: [String], in dir: URL, to archive: URL) -> Shell.Result {
+        let fm = FileManager.default
+        let clones = (try? dir.resourceValues(forKeys: [.volumeSupportsFileCloningKey]))?.volumeSupportsFileCloning == true
+        let stage = (clones ? archive.deletingLastPathComponent() : fm.temporaryDirectory).appendingPathComponent("MacXplorer-\(UUID().uuidString)")
+        do { try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
+        catch { return Shell.Result(status: -1, output: error.localizedDescription) }
+        defer {
+            // The copies of locked and read-only items can't be deleted as they are.
+            _ = Shell.run("/usr/bin/chflags", ["-R", "nouchg", stage.path])
+            _ = Shell.run("/bin/chmod", ["-R", "u+rwX", stage.path])
+            try? fm.removeItem(at: stage)
+        }
+        // "./" keeps names that start with "-" (e.g. a file called "-m") from being read as options.
+        let copied = Shell.run("/bin/cp", ["-Rpc"] + names.map { "./" + $0 } + [stage.path], cwd: dir)
+        guard copied.status == 0 else { return copied }
+        return Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", stage.path, archive.path])
     }
 
     func extract(_ url: URL) {

@@ -65,7 +65,7 @@ struct RootView: View {
     @State private var model: WindowModel
 
     init(seed: WindowSeed) {
-        let loc: Location = seed.path.map { .folder(URL(fileURLWithPath: $0)) } ?? .home
+        let loc: Location = seed.path.map { .folder(URL(fileURLWithPath: $0, isDirectory: true)) } ?? .home
         _model = State(initialValue: WindowModel(location: loc))
     }
 

@@ -15,7 +15,7 @@ struct IconView: View {
     }
 
     var body: some View {
-        FileIcon(url: item.url, fallback: fallbackType, override: thumb)
+        FileIcon(url: item.url, modified: item.modified, fallback: fallbackType, override: thumb)
             .shadow(color: thumb != nil ? .black.opacity(0.2) : .clear, radius: 1.5, y: 0.5)
             .frame(width: size, height: size)
             .task(id: "\(item.url.path)|\(Int(size))|\(item.modified?.timeIntervalSince1970 ?? 0)|\(thumbnails)") {
@@ -29,20 +29,21 @@ struct IconView: View {
 /// once it has loaded off the main thread, so a busy network share can't freeze the window.
 struct FileIcon: View {
     let url: URL
+    var modified: Date? = nil
     let fallback: UTType
     var override: NSImage? = nil
     @State private var loaded: NSImage?
 
     var body: some View {
         let cache = IconCache.shared
-        Image(nsImage: override ?? loaded ?? cache.cachedIcon(for: url) ?? cache.generic(fallback))
+        Image(nsImage: override ?? loaded ?? cache.cachedIcon(for: url, modified: modified) ?? cache.generic(fallback))
             .resizable()
             .interpolation(.high)
             .aspectRatio(contentMode: .fit)
-            .task(id: url) {
+            .task(id: "\(url.path)|\(modified?.timeIntervalSince1970 ?? 0)") {
                 loaded = nil
-                guard cache.cachedIcon(for: url) == nil else { return }
-                let i = await cache.load(url)
+                guard cache.cachedIcon(for: url, modified: modified) == nil else { return }
+                let i = await cache.load(url, modified: modified)
                 if !Task.isCancelled { loaded = i }
             }
     }
@@ -155,8 +156,8 @@ struct GridContent: View {
                     .contextMenu { BackgroundMenu(tab: tab) }
                 }
                 .onChange(of: cols, initial: true) { _, c in tab.gridColumns = c }
-                .onChange(of: tab.cursor) { _, c in
-                    if let c { proxy.scrollTo(c) }
+                .onChange(of: tab.cursor, initial: true) { _, c in
+                    if let c, tab.selection.contains(c) { proxy.scrollTo(c) }
                 }
             }
         }
@@ -269,8 +270,17 @@ struct ListContent: View {
     @State private var columnsPlace: String?
 
     var body: some View {
+        ScrollViewReader { proxy in
+            table
+                .onChange(of: tab.cursor, initial: true) { _, c in
+                    if let c, tab.selection.contains(c) { proxy.scrollTo(c) }
+                }
+        }
+    }
+
+    private var table: some View {
         let iconSize = Library.shared.listIconSize
-        Table(of: FileItem.self, selection: $tab.selection, sortOrder: sortOrder, columnCustomization: $columns) {
+        return Table(of: FileItem.self, selection: $tab.selection, sortOrder: sortOrder, columnCustomization: $columns) {
             TableColumn("Name", value: \FileItem.name) { item in
                 NameCell(item: item, tab: tab, iconSize: iconSize)
             }

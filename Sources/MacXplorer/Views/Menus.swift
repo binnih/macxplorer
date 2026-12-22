@@ -20,8 +20,8 @@ struct ItemMenu: View {
         }
         if let s = single, !s.isDirectory {
             Menu("Open With") {
-                let def = NSWorkspace.shared.urlForApplication(toOpen: s.url)
-                ForEach(Actions.openApps(for: s.url), id: \.self) { app in
+                let (apps, def) = Actions.openApps(for: s)
+                ForEach(apps, id: \.self) { app in
                     Button(FileManager.default.displayName(atPath: app.path) + (app == def ? " (Default)" : "")) {
                         Actions.open([s.url], with: app)
                     }
