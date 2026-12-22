@@ -946,7 +946,11 @@ final class TabModel: Identifiable {
             if let tmpDir = sameVolume ?? ((try? fm.createDirectory(at: fallback, withIntermediateDirectories: false,
                                                                      attributes: [.posixPermissions: 0o700])) != nil ? fallback : nil) {
                 let tmp = tmpDir.appendingPathComponent(dest.lastPathComponent)
-                if urls.count == 1 {
+                // ditto waits forever for data from a named pipe, so with one inside, `zip` below packs even a single item.
+                // Other lines than paths are errors, such as a folder that can't be read; ditto packs the rest then.
+                let hasPipe = urls.count == 1 && Shell.run("/usr/bin/find", [first.path, "-type", "p", "-print", "-quit"])
+                    .output.split(separator: "\n").contains { $0.hasPrefix("/") }
+                if urls.count == 1 && !hasPipe {
                     // For a file, --keepParent would store the name of the folder it's in.
                     r = Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc"] + (isDir.boolValue ? ["--keepParent"] : [])
                                   + [first.path, tmp.path])
@@ -971,13 +975,18 @@ final class TabModel: Identifiable {
         }
     }
 
-    /// Packs several items of `dir`. Only ditto keeps Finder tags and resource forks, but it takes one folder, so copies
-    /// of the items are put in one. On an APFS disk those are clones, made at once and taking no space; for other
-    /// drives they go on this Mac's own disk, so a share sends each file only once.
+    /// Packs items of `dir`, leaving out named pipes. Only ditto keeps Finder tags and resource forks, but it takes one
+    /// folder, so copies of the items are put in one. On an APFS disk those are clones, made at once and taking no space.
+    /// Elsewhere they would be real copies that may not fit, so there zip packs the items, without the tags.
     private nonisolated static func zip(_ names: [String], in dir: URL, to archive: URL) -> Shell.Result {
         let fm = FileManager.default
-        let clones = (try? dir.resourceValues(forKeys: [.volumeSupportsFileCloningKey]))?.volumeSupportsFileCloning == true
-        let stage = (clones ? archive.deletingLastPathComponent() : fm.temporaryDirectory).appendingPathComponent("MacXplorer-\(UUID().uuidString)")
+        let items = names.map { "./" + $0 }   // "./" keeps names that start with "-" (e.g. "-m") from being read as options
+        let tmpDir = archive.deletingLastPathComponent()
+        guard (try? dir.resourceValues(forKeys: [.volumeSupportsFileCloningKey]))?.volumeSupportsFileCloning == true,
+              Loader.sameVolume(dir, tmpDir) else {
+            return Shell.run("/usr/bin/zip", ["-r", "-y", "-q", archive.path] + items, cwd: dir)
+        }
+        let stage = tmpDir.appendingPathComponent("MacXplorer-\(UUID().uuidString)")
         do { try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
         catch { return Shell.Result(status: -1, output: error.localizedDescription) }
         defer {
@@ -986,9 +995,9 @@ final class TabModel: Identifiable {
             _ = Shell.run("/bin/chmod", ["-R", "u+rwX", stage.path])
             try? fm.removeItem(at: stage)
         }
-        // "./" keeps names that start with "-" (e.g. a file called "-m") from being read as options.
-        let copied = Shell.run("/bin/cp", ["-Rpc"] + names.map { "./" + $0 } + [stage.path], cwd: dir)
+        let copied = Shell.run("/bin/cp", ["-Rpc"] + items + [stage.path], cwd: dir)
         guard copied.status == 0 else { return copied }
+        _ = Shell.run("/usr/bin/find", [stage.path, "-type", "p", "-delete"])
         return Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", stage.path, archive.path])
     }
 

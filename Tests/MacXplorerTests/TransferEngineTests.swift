@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import MacXplorer
 
@@ -306,6 +307,59 @@ import Testing
         #expect(try fm.subpathsOfDirectory(atPath: dest.path).sorted() == ["-m", "link", "sub", "sub/a.txt"])
         #expect(getxattr(dest.path + "/-m", tag, nil, 0, 0, 0) == 3)
         #expect(try fm.destinationOfSymbolicLink(atPath: dest.path + "/link") == "sub/a.txt")
+    }
+
+    /// A named pipe is left out, for one item and for several: ditto would wait for its data forever.
+    @MainActor @Test(arguments: [["sub"], ["sub", "link"]]) func compressingLeavesPipesOut(_ names: [String]) async throws {
+        defer { try? fm.removeItem(at: root) }
+        let pipe = src.path + "/sub/pipe"
+        #expect(mkfifo(pipe, 0o600) == 0)
+        let tab = TabModel(location: .folder(src), window: nil)
+        let zip = src.appendingPathComponent(names.count == 1 ? "sub.zip" : "Archive.zip")
+        tab.compress(names.map { src.appendingPathComponent($0) })
+        try await waitFor("the archive") { fm.fileExists(atPath: zip.path) }
+        #expect(Shell.run("/usr/bin/ditto", ["-x", "-k", zip.path, dest.path]).status == 0)
+        #expect(try fm.subpathsOfDirectory(atPath: dest.path).sorted() == (names + ["sub/a.txt"]).sorted())
+    }
+
+    /// On a drive that can't clone, the items are packed where they are: copies of them could fill this Mac's disk.
+    /// `zip` does that; an archive made from copies by ditto has a __MACOSX folder.
+    @MainActor @Test func compressingOnOtherDrivesMakesNoCopies() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive(format: "ExFAT")
+        defer { detach(mount) }
+        for n in ["-m", "b"] { try Data(n.utf8).write(to: mount.appendingPathComponent(n)) }
+        let tab = TabModel(location: .folder(mount), window: nil), zip = mount.appendingPathComponent("Archive.zip")
+        tab.compress(["-m", "b"].map { mount.appendingPathComponent($0) })
+        try await waitFor("the archive") { fm.fileExists(atPath: zip.path) }
+        #expect(Shell.run("/usr/bin/unzip", ["-Z1", zip.path]).output == "-m\nb\n")
+    }
+
+    /// List view shows the selected item in full: when the list just opened, and in rows it hasn't drawn yet.
+    @MainActor @Test func listScrollsToSelectedItem() async throws {
+        defer { try? fm.removeItem(at: root) }
+        _ = NSApplication.shared
+        for i in 1000..<2000 { try Data().write(to: src.appendingPathComponent("f\(i)")) }
+        let tab = TabModel(location: .folder(src), window: nil)
+        tab.viewMode = .grid
+        tab.start()
+        defer { tab.close() }
+        let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 800, height: 500), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: MainContent(tab: tab).frame(width: 800, height: 500))
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        try await waitFor("the folder") { !tab.isLoading }
+        func table(_ v: NSView?) -> NSTableView? { v as? NSTableView ?? v?.subviews.lazy.compactMap { table($0) }.first }
+        for row in [500, tab.displayedItems.count - 1] {
+            tab.moveCursor(to: row, extend: false)
+            tab.viewMode = .list
+            try await waitFor("row \(row) to show") {
+                guard let t = table(window.contentView), row < t.numberOfRows else { return false }
+                let r = t.rect(ofRow: row), shown = t.visibleRect
+                return r.minY > shown.minY - 1 && r.maxY < shown.maxY + 1
+            }
+        }
     }
 
     /// Changes in the folder don't restart a running search over and over: it finishes, then runs once more.

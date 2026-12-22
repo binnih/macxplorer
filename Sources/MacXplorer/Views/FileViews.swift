@@ -269,13 +269,26 @@ struct ListContent: View {
     @State private var columns = TableColumnCustomization<FileItem>()
     @State private var columnsPlace: String?
 
+    /// Sits behind the table, to find it by.
+    @State private var marker = NSView()
+
     var body: some View {
-        ScrollViewReader { proxy in
-            table
-                .onChange(of: tab.cursor, initial: true) { _, c in
-                    if let c, tab.selection.contains(c) { proxy.scrollTo(c) }
+        table
+            .background(ViewHolder(view: marker))
+            .onChange(of: tab.cursor, initial: true) { _, c in
+                guard let c, tab.selection.contains(c) else { return }
+                // Not with ScrollViewReader: it stops short of rows that weren't drawn yet, and in a big folder that just
+                // opened it doesn't find them at all. Later, once the table has the new rows.
+                DispatchQueue.main.async {
+                    guard let row = tab.displayedItems.firstIndex(where: { $0.url == c }),
+                          let table = marker.nearestTable, row < table.numberOfRows else { return }
+                    // Twice, and first to the row after it: rows grow when they are laid out, which moves this one down.
+                    for r in [min(row + 1, table.numberOfRows - 1), row] {
+                        table.scrollRowToVisible(r)
+                        table.layoutSubtreeIfNeeded()
+                    }
                 }
-        }
+            }
     }
 
     private var table: some View {
@@ -413,5 +426,20 @@ struct StarToggle: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(starred ? "Unstar" : "Star")
+    }
+}
+
+/// Puts a view made elsewhere into SwiftUI.
+private struct ViewHolder: NSViewRepresentable {
+    let view: NSView
+    func makeNSView(context: Context) -> NSView { view }
+    func updateNSView(_ v: NSView, context: Context) {}
+}
+
+private extension NSView {
+    /// The table in the smallest part of the window that also holds this view: the sidebar is a table too.
+    var nearestTable: NSTableView? {
+        func find(_ v: NSView) -> NSTableView? { v as? NSTableView ?? v.subviews.lazy.compactMap(find).first }
+        return sequence(first: self, next: \.superview).lazy.compactMap(find).first
     }
 }
