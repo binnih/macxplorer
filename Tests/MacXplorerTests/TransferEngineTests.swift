@@ -100,6 +100,70 @@ import Testing
         #expect(!fm.fileExists(atPath: src.path))
     }
 
+    /// A move deletes the originals only once the copies are really on the other drive, not still in the Mac's memory.
+    /// Copying the drive's image file at that moment shows what a pulled plug would leave.
+    @Test func moveBetweenDrivesWaitsForTheDrive() throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive(format: "HFS+")
+        let big = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0) }), image = root.path + "/drive.dmg"
+        try big.write(to: src.appendingPathComponent("big.bin"))
+        let r = run([src], to: mount, move: true)
+        #expect(clonefile(image, root.path + "/pulled.dmg", 0) == 0)
+        detach(mount)
+        #expect(r.errors.isEmpty && !fm.fileExists(atPath: src.path))
+        let attached = Shell.run("/usr/bin/hdiutil", ["attach", root.path + "/pulled.dmg", "-mountpoint", mount.path, "-nobrowse"])
+        try #require(attached.status == 0, "\(attached.output)")
+        defer { detach(mount) }
+        #expect((try? Data(contentsOf: mount.appendingPathComponent("src/big.bin"))) == big)
+    }
+
+    /// A drive that is lost during a move: the originals of what was already copied are still there.
+    @Test func moveToALostDriveKeepsTheOriginals() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive(), first = root.appendingPathComponent("first.txt")
+        try Data("first".utf8).write(to: first)
+        for i in 0..<500 { try Data(count: 1000).write(to: src.appendingPathComponent("f\(i).bin")) }
+        let control = OperationControl(), counter = ProgressCounter(), sources = [first, src]
+        let move = Task.detached {
+            TransferEngine.run(sources: sources, dest: mount, move: true, control: control, counter: counter)
+        }
+        for _ in 0..<50_000 where counter.snapshot.files < 5 { usleep(100) }
+        control.pause()   // "first.txt" is copied, and most of "src" isn't
+        detach(mount)
+        control.resume()
+
+        let r = await move.value
+        #expect(r.pairs.isEmpty && r.errors.count == 2)
+        #expect(try String(contentsOf: first, encoding: .utf8) == "first")
+        #expect(try fm.contentsOfDirectory(atPath: src.path).count == 502)
+    }
+
+    /// Deleting a finished copy while the rest of the move runs keeps its original: the user took the copy for a spare one.
+    @Test func moveKeepsOriginalsWhoseCopyIsGone() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        let first = root.appendingPathComponent("first.txt"), folder = root.appendingPathComponent("folder")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        for f in [first, folder.appendingPathComponent("a"), folder.appendingPathComponent("b")] { try Data("only".utf8).write(to: f) }
+        for i in 0..<500 { try Data(count: 1000).write(to: src.appendingPathComponent("f\(i).bin")) }
+        let control = OperationControl(), counter = ProgressCounter(), sources = [first, folder, src]
+        let move = Task.detached {
+            TransferEngine.run(sources: sources, dest: mount, move: true, control: control, counter: counter)
+        }
+        for _ in 0..<50_000 where counter.snapshot.files < 8 { usleep(100) }
+        control.pause()   // the first two are copied, and most of "src" isn't
+        for gone in ["first.txt", "folder/a"] { try fm.removeItem(at: mount.appendingPathComponent(gone)) }
+        control.resume()
+
+        let r = await move.value
+        #expect(r.errors.count == 2)   // one for each item that left something behind
+        #expect(r.pairs.map(\.0) == [folder, src])
+        #expect(try String(contentsOf: first, encoding: .utf8) == "only")
+        #expect(try fm.contentsOfDirectory(atPath: folder.path) == ["a"])
+        #expect(!fm.fileExists(atPath: src.path))
+    }
+
     /// A move to another drive deletes only what it copied: a folder it couldn't read stays at the source, with
     /// its parents, and the move says so.
     @Test func moveBetweenDrivesKeepsWhatItCouldNotCopy() throws {
@@ -361,6 +425,20 @@ import Testing
         tab.compress(["-m", "b"].map { mount.appendingPathComponent($0) })
         try await waitFor("the archive") { fm.fileExists(atPath: zip.path) }
         #expect(Shell.run("/usr/bin/unzip", ["-Z1", zip.path]).output == "-m\nb\n")
+    }
+
+    /// More items than macOS takes in one command, which crashed the app: here, and on a drive that can't clone.
+    @MainActor @Test(arguments: [false, true]) func compressingThousands(_ otherDrive: Bool) async throws {
+        defer { try? fm.removeItem(at: root) }
+        let dir = otherDrive ? try await Task.detached { try attachDrive(format: "HFS+") }.value : dest
+        defer { if otherDrive { detach(dir) } }
+        let names = (0..<4200).map { "f\($0)" }, zip = dir.appendingPathComponent("Archive.zip")
+        for n in names { try Data().write(to: dir.appendingPathComponent(n)) }
+        let tab = TabModel(location: .folder(dir), window: nil)
+        tab.compress(names.map { dir.appendingPathComponent($0) })
+        try await waitFor("the archive") { fm.fileExists(atPath: zip.path) }
+        let packed = Shell.run("/usr/bin/unzip", ["-Z1", zip.path]).output.split(separator: "\n").map(String.init)
+        #expect(Set(packed.filter { !$0.hasPrefix("__MACOSX") }) == Set(names))
     }
 
     /// List view shows the selected item in full: when the list just opened, and in rows it hasn't drawn yet.
@@ -638,6 +716,26 @@ import Testing
         }
         #expect(try fm.attributesOfItem(atPath: out.path + "/tool")[.posixPermissions] as? Int == 0o555)
         #expect(!marked(outside))
+    }
+
+    /// Extract Here says so when a file in a zip is damaged, and doesn't check "a1.zip" when asked about "a[1].zip".
+    @MainActor @Test func extractReportsDamagedZip() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let good = dest.appendingPathComponent("a1.zip"), bad = dest.appendingPathComponent("a[1].zip")
+        #expect(Shell.run("/usr/bin/zip", ["-0", "-q", good.path, "a.txt"], cwd: src.appendingPathComponent("sub")).status == 0)
+        _ = NSApplication.shared
+        var bytes = try Data(contentsOf: good)
+        bytes.replaceSubrange(try #require(bytes.range(of: Data("hello".utf8))), with: Data("hellp".utf8))
+        try bytes.write(to: bad)
+        for (archive, damaged) in [(good, false), (bad, true)] {
+            let window = NSWindow(), model = WindowModel(location: .folder(dest))
+            model.attach(window)
+            defer { model.teardown() }
+            model.activeTab.extract(archive)
+            try await waitFor("the extraction") { window.undoManager?.canUndo == true }
+            #expect((model.errorMessage?.contains("a.txt") == true) == damaged, "\(model.errorMessage ?? "no message")")
+            #expect(fm.fileExists(atPath: archive.deletingPathExtension().path + "/a.txt"))
+        }
     }
 
     /// Extract Here: an archive holding one folder of its own name unpacks as that folder, not inside a second one.

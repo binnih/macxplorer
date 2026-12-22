@@ -148,7 +148,8 @@ enum TransferEngine {
         counter.update { $0.preparing = false }
 
         // 2. Execute, one top-level item at a time.
-        for item in items {
+        var copied: [(item: Item, stamps: [String: Stamp], skipped: [String: String])] = []   // for a move: originals to delete
+        copying: for item in items {
             guard control.checkpoint() else { break }
             counter.update { $0.current = item.src.lastPathComponent }
             if item.rename {
@@ -166,18 +167,38 @@ enum TransferEngine {
             switch copyTree(item, stamps: &stamps, skipped: &skipped, control: control, counter: counter) {
             case .done:
                 result.errors += skipped.values.filter { !$0.isEmpty }.sorted()
-                if let stamps, !removeCopied(item, stamps, skipped: skipped) {
-                    result.errors.append("Moved “\(item.src.lastPathComponent)”, but some items weren’t copied, were changed during the move or couldn’t be removed, and were left in the original location.")
-                }
-                result.pairs.append((item.src, item.target))
+                if let stamps { copied.append((item, stamps, skipped)) } else { result.pairs.append((item.src, item.target)) }
             case .cancelled:
                 // copyTree removed the half-copied item; items that finished stay.
-                return result
+                break copying
             case .failed(let msg):
                 result.errors.append(msg)
             }
         }
+
+        // 3. A move deletes the originals last, once the copies are really on the other drive.
+        guard !copied.isEmpty else { return result }
+        counter.update { $0.current = "Waiting for the drive to save the files…" }   // can take a while, at 100%
+        do { try flush(dest) } catch {
+            result.errors.append("The originals were kept, because the copies may not have been saved: \(error.localizedDescription)")
+            return result
+        }
+        for (item, stamps, skipped) in copied {
+            if !removeCopied(item, stamps, skipped: skipped) {
+                result.errors.append("Moved “\(item.src.lastPathComponent)”, but some items weren’t copied, were changed during the move, no longer had their copy or couldn’t be removed, and were left in the original location.")
+            }
+            // Without its copy the item wasn't moved, so its star and bookmark stay with the original.
+            if FileNaming.occupied(item.target.path) { result.pairs.append((item.src, item.target)) }
+        }
         return result
+    }
+
+    /// Waits until everything copied to the drive `dir` is on has been written to it. Until then it can be in this Mac's
+    /// memory only, and pulling the plug would lose it.
+    private static func flush(_ dir: URL) throws {
+        let code = sync_volume_np(dir.path, SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT)   // the error itself; `errno` isn't set
+        // Some network drives can't do this (WebDAV answers ENOTTY): there a move goes on without it.
+        if code != 0 && ![ENOTTY, ENOTSUP, EOPNOTSUPP].contains(code) { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
     }
 
     /// Why `items` don't fit on the disk `dest` is on, or nil if they do. Said up front, since otherwise the copy runs
@@ -310,11 +331,14 @@ enum TransferEngine {
 
     /// After copying between volumes for a move, removes only what was copied, deepest first. Anything the copy
     /// didn't include (`skipped`, sockets, pipes, files added or saved again during the move) stays, along with the
-    /// folders holding it. Returns false if anything was left behind.
+    /// folders holding it. So does anything whose copy is gone: until now both could be seen, so the user may have taken
+    /// the copy for a spare one and deleted it, or the drive may be lost. Returns false if anything was left behind.
     private static func removeCopied(_ item: Item, _ stamps: [String: Stamp], skipped: [String: String]) -> Bool {
         var clean = skipped.isEmpty
         for entry in item.entries.reversed() where skipped[entry.rel] == nil {
             let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
+            let d = entry.rel.isEmpty ? item.target : item.target.appendingPathComponent(entry.rel)
+            guard FileNaming.occupied(d.path) else { clean = false; continue }
             switch entry.kind {
             case .dir:
                 if Darwin.rmdir(s.path) != 0 { clean = false }   // fails, by design, if anything is still inside

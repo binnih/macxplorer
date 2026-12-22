@@ -318,6 +318,18 @@ struct FileIdentity: Sendable {
 enum Shell {
     struct Result { let status: Int32; let output: String }
 
+    /// Runs the program for 500 of `items` at a time, each time with `args` before them and `after` behind them, until one
+    /// run fails. macOS refuses a longer list: over 4,096 arguments crash the app, and over 1 MB doesn't start.
+    static func run(_ path: String, _ args: [String], each items: [String], _ after: [String] = [], cwd: URL? = nil) -> Result {
+        var output = ""
+        for i in stride(from: 0, to: items.count, by: 500) {
+            let r = run(path, args + items[i..<min(i + 500, items.count)] + after, cwd: cwd)
+            output += r.output
+            if r.status != 0 { return Result(status: r.status, output: output) }
+        }
+        return Result(status: 0, output: output)
+    }
+
     /// With `stdout`, the program's output is written to that new file and only its errors are returned.
     static func run(_ path: String, _ args: [String], cwd: URL? = nil, stdout file: URL? = nil) -> Result {
         let p = Process()

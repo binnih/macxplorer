@@ -949,7 +949,7 @@ final class TabModel: Identifiable {
                 // Both packers leave out what's in a folder they can't read and still report success; find doesn't.
                 // ditto also waits forever for data from a named pipe and fails on a socket, so with one of those inside,
                 // `zip` below packs even a single item.
-                let special = Shell.run("/usr/bin/find", urls.map(\.path) + ["(", "-type", "p", "-o", "-type", "s", ")"])
+                let special = Shell.run("/usr/bin/find", [], each: urls.map(\.path), ["(", "-type", "p", "-o", "-type", "s", ")"])
                 if special.status != 0 {
                     r = special
                 } else if urls.count == 1 && special.output.isEmpty {
@@ -987,7 +987,8 @@ final class TabModel: Identifiable {
         let tmpDir = archive.deletingLastPathComponent()
         guard (try? dir.resourceValues(forKeys: [.volumeSupportsFileCloningKey]))?.volumeSupportsFileCloning == true,
               Loader.sameVolume(dir, tmpDir) else {
-            return Shell.run("/usr/bin/zip", ["-r", "-y", "-q", archive.path] + items, cwd: dir)
+            // -g adds to the archive; without it, every run after the first would copy the whole archive again.
+            return Shell.run("/usr/bin/zip", ["-r", "-y", "-q", "-g", archive.path], each: items, cwd: dir)
         }
         let stage = tmpDir.appendingPathComponent("MacXplorer-\(UUID().uuidString)")
         do { try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
@@ -998,7 +999,7 @@ final class TabModel: Identifiable {
             _ = Shell.run("/bin/chmod", ["-R", "u+rwX", stage.path])
             try? fm.removeItem(at: stage)
         }
-        let copied = Shell.run("/bin/cp", ["-Rpc"] + items + [stage.path], cwd: dir)
+        let copied = Shell.run("/bin/cp", ["-Rpc"], each: items, [stage.path], cwd: dir)
         guard copied.status == 0 else { return copied }
         _ = Shell.run("/usr/bin/find", [stage.path, "-type", "p", "-delete"])
         return Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", stage.path, archive.path])
@@ -1019,11 +1020,20 @@ final class TabModel: Identifiable {
                 ? FileNaming.unique(url.deletingPathExtension(), isDirectory: false, copy: false)
                 : FileNaming.unique(dir.appendingPathComponent(name), isDirectory: true, copy: false)
             let r: Shell.Result
+            var damage: String?
             if single {
                 r = Shell.run("/usr/bin/gzip", ["-dc", url.path], stdout: out)   // macOS gzip also reads bzip2 and xz
             } else if url.pathExtension.lowercased() == "zip" {
                 try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
                 r = Shell.run("/usr/bin/ditto", ["-x", "-k", url.path, out.path])
+                // ditto doesn't notice that a file came out wrong; unzip does, and answers 2. It reads the name as a
+                // pattern, where "a[1].zip" would mean "a1.zip", so those signs go in brackets. Not after a failure: for a zip
+                // with a password, unzip would wait for it in the Terminal the app was started from.
+                if r.status == 0 {
+                    let name = url.lastPathComponent.replacingOccurrences(of: "[\\[*?]", with: "[$0]", options: .regularExpression)
+                    let check = Shell.run("/usr/bin/unzip", ["-tqq", dir.path + "/" + name])
+                    if check.status == 2 { damage = check.output }
+                }
             } else {
                 try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
                 r = Shell.run("/usr/bin/tar", ["-xf", url.path, "-C", out.path])
@@ -1033,13 +1043,16 @@ final class TabModel: Identifiable {
                 if !single { Self.unwrapSingleFolder(out) }
                 if url.pathExtension.lowercased() != "zip" { Quarantine.copy(from: url, to: out) }   // ditto already did
             }
-            await MainActor.run {
+            await MainActor.run { [damage] in
                 Operations.shared.running -= 1
                 guard let self else { return }
                 if r.status != 0 { self.window?.showError("Extraction failed.\n\(r.output)"); return }
                 self.registerTrashUndo("Extract", [out])
                 if dir.path == self.location.folderURL?.path { self.pendingSelection = [out.path] }
                 self.reload()
+                if let damage {
+                    self.window?.showError("“\(url.lastPathComponent)” is damaged. It was extracted, but these files are wrong or incomplete:\n\(damage)")
+                }
             }
         }
     }
