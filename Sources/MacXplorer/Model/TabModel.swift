@@ -946,11 +946,13 @@ final class TabModel: Identifiable {
             if let tmpDir = sameVolume ?? ((try? fm.createDirectory(at: fallback, withIntermediateDirectories: false,
                                                                      attributes: [.posixPermissions: 0o700])) != nil ? fallback : nil) {
                 let tmp = tmpDir.appendingPathComponent(dest.lastPathComponent)
-                // ditto waits forever for data from a named pipe, so with one inside, `zip` below packs even a single item.
-                // Other lines than paths are errors, such as a folder that can't be read; ditto packs the rest then.
-                let hasPipe = urls.count == 1 && Shell.run("/usr/bin/find", [first.path, "-type", "p", "-print", "-quit"])
-                    .output.split(separator: "\n").contains { $0.hasPrefix("/") }
-                if urls.count == 1 && !hasPipe {
+                // Both packers leave out what's in a folder they can't read and still report success; find doesn't.
+                // ditto also waits forever for data from a named pipe and fails on a socket, so with one of those inside,
+                // `zip` below packs even a single item.
+                let special = Shell.run("/usr/bin/find", urls.map(\.path) + ["(", "-type", "p", "-o", "-type", "s", ")"])
+                if special.status != 0 {
+                    r = special
+                } else if urls.count == 1 && special.output.isEmpty {
                     // For a file, --keepParent would store the name of the folder it's in.
                     r = Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc"] + (isDir.boolValue ? ["--keepParent"] : [])
                                   + [first.path, tmp.path])
@@ -975,9 +977,10 @@ final class TabModel: Identifiable {
         }
     }
 
-    /// Packs items of `dir`, leaving out named pipes. Only ditto keeps Finder tags and resource forks, but it takes one
-    /// folder, so copies of the items are put in one. On an APFS disk those are clones, made at once and taking no space.
-    /// Elsewhere they would be real copies that may not fit, so there zip packs the items, without the tags.
+    /// Packs items of `dir`, leaving out named pipes and sockets. Only ditto keeps Finder tags and resource forks, but it
+    /// takes one folder, so copies of the items are put in one. On an APFS disk those are clones, made at once and taking
+    /// no space. Elsewhere they would be real copies that may not fit, so there zip packs the items, without the tags.
+    /// shortcut: zip fails on a socket, so on those drives Compress stops with its message; filter them if someone needs it.
     private nonisolated static func zip(_ names: [String], in dir: URL, to archive: URL) -> Shell.Result {
         let fm = FileManager.default
         let items = names.map { "./" + $0 }   // "./" keeps names that start with "-" (e.g. "-m") from being read as options

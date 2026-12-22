@@ -74,7 +74,12 @@ import Testing
         return mount
     }
 
-    private func detach(_ mount: URL) { _ = Shell.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
+    /// Keeps the main thread answering meanwhile: macOS asks this process too before it unmounts, and waits 10 s for it.
+    private func detach(_ mount: URL) {
+        let done = DispatchGroup()
+        DispatchQueue.global().async(group: done) { _ = Shell.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
+        while done.wait(timeout: .now() + 0.01) == .timedOut { RunLoop.current.run(until: Date()) }
+    }
 
     /// A move to another drive copies the data in chunks, then deletes the original: the path that can lose data.
     @Test func moveBetweenDrivesCopiesThenRemovesSource() throws {
@@ -309,11 +314,15 @@ import Testing
         #expect(try fm.destinationOfSymbolicLink(atPath: dest.path + "/link") == "sub/a.txt")
     }
 
-    /// A named pipe is left out, for one item and for several: ditto would wait for its data forever.
-    @MainActor @Test(arguments: [["sub"], ["sub", "link"]]) func compressingLeavesPipesOut(_ names: [String]) async throws {
+    /// A named pipe or a socket is left out, for one item and for several: ditto waits for a pipe's data forever, and
+    /// fails on a socket.
+    @MainActor @Test(arguments: [["sub"], ["sub", "link"]], ["pipe", "socket"])
+    func compressingLeavesOut(_ names: [String], _ special: String) async throws {
         defer { try? fm.removeItem(at: root) }
-        let pipe = src.path + "/sub/pipe"
-        #expect(mkfifo(pipe, 0o600) == 0)
+        let sub = src.appendingPathComponent("sub")
+        let made = special == "pipe" ? Shell.run("/usr/bin/mkfifo", ["x"], cwd: sub)
+            : Shell.run("/usr/bin/perl", ["-MIO::Socket::UNIX", "-e", "IO::Socket::UNIX->new(Local => 'x', Listen => 1) or die $!"], cwd: sub)
+        #expect(made.status == 0 && fm.fileExists(atPath: sub.path + "/x"), "\(made.output)")
         let tab = TabModel(location: .folder(src), window: nil)
         let zip = src.appendingPathComponent(names.count == 1 ? "sub.zip" : "Archive.zip")
         tab.compress(names.map { src.appendingPathComponent($0) })
@@ -322,11 +331,30 @@ import Testing
         #expect(try fm.subpathsOfDirectory(atPath: dest.path).sorted() == (names + ["sub/a.txt"]).sorted())
     }
 
+    /// A folder that can't be read stops Compress with a message: ditto and zip leave out what's in it without an error.
+    @MainActor @Test func compressingReportsUnreadableFolder() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try await Task.detached { try attachDrive(format: "HFS+") }.value   // slow, so not on the main thread
+        defer { detach(mount) }
+        let closed = mount.appendingPathComponent("d/closed")
+        try fm.createDirectory(at: closed, withIntermediateDirectories: true)
+        for n in ["d/closed/a", "d/z", "z"] { try Data(n.utf8).write(to: mount.appendingPathComponent(n)) }
+        #expect(chmod(closed.path, 0) == 0)
+        for (names, archive) in [(["d"], "d.zip"), (["d", "z"], "Archive.zip")] {
+            let model = WindowModel(location: .folder(mount)), zip = mount.appendingPathComponent(archive)
+            defer { model.activeTab.close() }
+            model.activeTab.compress(names.map { mount.appendingPathComponent($0) })
+            try await waitFor("an answer") { model.errorMessage != nil || fm.fileExists(atPath: zip.path) }
+            #expect(model.errorMessage?.contains("closed: Permission denied") == true)
+            #expect(!fm.fileExists(atPath: zip.path))
+        }
+    }
+
     /// On a drive that can't clone, the items are packed where they are: copies of them could fill this Mac's disk.
     /// `zip` does that; an archive made from copies by ditto has a __MACOSX folder.
     @MainActor @Test func compressingOnOtherDrivesMakesNoCopies() async throws {
         defer { try? fm.removeItem(at: root) }
-        let mount = try attachDrive(format: "ExFAT")
+        let mount = try await Task.detached { try attachDrive(format: "ExFAT") }.value
         defer { detach(mount) }
         for n in ["-m", "b"] { try Data(n.utf8).write(to: mount.appendingPathComponent(n)) }
         let tab = TabModel(location: .folder(mount), window: nil), zip = mount.appendingPathComponent("Archive.zip")
