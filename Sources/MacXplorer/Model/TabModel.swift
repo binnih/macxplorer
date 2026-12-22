@@ -1032,7 +1032,13 @@ final class TabModel: Identifiable {
                     // Without a language, which an app from Finder doesn't have, tar garbles names like "æ.txt".
                     let check = Shell.run("/bin/sh", ["-c", "LC_ALL=en_US.UTF-8 /usr/bin/tar -xOf \"$0\" > /dev/null", url.path])
                     let wrong = check.output.components(separatedBy: "\n").filter { $0.contains("bad CRC") }
-                    if !wrong.isEmpty { damage = wrong.map { $0.components(separatedBy: ": ZIP bad CRC")[0] }.joined(separator: "\n") }
+                    if !wrong.isEmpty {
+                        damage = "at least these files are wrong or incomplete:\n"
+                            + wrong.map { $0.components(separatedBy: ": ZIP bad CRC")[0] }.joined(separator: "\n")
+                    } else if check.status != 0 && !check.output.contains("Mac metadata") {
+                        // tar can give up before it names a file. "Mac metadata" is only its own size limit, not damage.
+                        damage = "some files may be wrong or incomplete."
+                    }
                 }
             } else {
                 try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
@@ -1051,7 +1057,7 @@ final class TabModel: Identifiable {
                 if dir.path == self.location.folderURL?.path { self.pendingSelection = [out.path] }
                 self.reload()
                 if let damage {
-                    self.window?.showError("“\(url.lastPathComponent)” is damaged. It was extracted, but these files are wrong or incomplete:\n\(damage)")
+                    self.window?.showError("“\(url.lastPathComponent)” is damaged. It was extracted, but \(damage)")
                 }
             }
         }

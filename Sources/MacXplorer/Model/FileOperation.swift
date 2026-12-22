@@ -65,6 +65,7 @@ final class ProgressCounter: @unchecked Sendable {
 struct TransferResult: Sendable {
     var pairs: [(URL, URL)] = []
     var errors: [String] = []
+    var stopped = false   // by Stop, before every item was done
 }
 
 enum TransferEngine {
@@ -150,7 +151,7 @@ enum TransferEngine {
         // 2. Execute, one top-level item at a time.
         var copied: [(item: Item, stamps: [String: Stamp], skipped: [String: String])] = []   // for a move: originals to delete
         copying: for item in items {
-            guard control.checkpoint() else { break }
+            guard control.checkpoint() else { result.stopped = true; break }
             counter.update { $0.current = item.src.lastPathComponent }
             if item.rename {
                 do {
@@ -170,6 +171,7 @@ enum TransferEngine {
                 if let stamps { copied.append((item, stamps, skipped)) } else { result.pairs.append((item.src, item.target)) }
             case .cancelled:
                 // copyTree removed the half-copied item; items that finished stay.
+                result.stopped = true
                 break copying
             case .failed(let msg):
                 result.errors.append(msg)
@@ -183,9 +185,8 @@ enum TransferEngine {
             result.errors.append("The originals were kept, because the copies may not have been saved: \(error.localizedDescription)")
             return result
         }
-        _ = control.checkpoint()   // Pause holds this last step too; after Stop, what was copied is still moved
         for (item, stamps, skipped) in copied {
-            if !removeCopied(item, stamps, skipped: skipped) {
+            if !removeCopied(item, stamps, skipped: skipped, control: control) {
                 result.errors.append("“\(item.src.lastPathComponent)” wasn’t moved completely: some items weren’t copied, were changed during the move, no longer had their copy or couldn’t be removed, and were left in the original location.")
             }
             // Without its copy the item wasn't moved, so its star and bookmark stay with the original.
@@ -334,11 +335,13 @@ enum TransferEngine {
     /// didn't include (`skipped`, sockets, pipes, files added or saved again during the move) stays, along with the
     /// folders holding it. So does anything whose copy is gone: until now both could be seen, so the user may have taken
     /// the copy for a spare one and deleted it, or the drive may be lost. Returns false if anything was left behind.
-    private static func removeCopied(_ item: Item, _ stamps: [String: Stamp], skipped: [String: String]) -> Bool {
+    private static func removeCopied(_ item: Item, _ stamps: [String: Stamp], skipped: [String: String],
+                                     control: OperationControl) -> Bool {
         var clean = skipped.isEmpty
         for entry in item.entries.reversed() where skipped[entry.rel] == nil {
             let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
             let d = entry.rel.isEmpty ? item.target : item.target.appendingPathComponent(entry.rel)
+            _ = control.checkpoint()   // Pause holds this too; after Stop, what was copied is still moved
             guard FileNaming.occupied(d.path) else { clean = false; continue }
             switch entry.kind {
             case .dir:
@@ -683,7 +686,7 @@ final class FileOperation: Identifiable {
         endDate = Date()
         completed = result.pairs
         errors = result.errors
-        if control.isCancelled && result.pairs.count < sources.count { phase = .cancelled }   // else Stop came too late
+        if control.isCancelled && (result.stopped || counter.snapshot.preparing) { phase = .cancelled }   // else Stop came too late
         else if result.pairs.isEmpty && !result.errors.isEmpty { phase = .failed }
         else { phase = .finished }
         onFinish?(self)

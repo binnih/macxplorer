@@ -62,16 +62,17 @@ import Testing
         #expect(try String(contentsOf: dest.appendingPathComponent("src/sub/a.txt"), encoding: .utf8) == "hello")
     }
 
-    /// Stop pressed once everything is moved: the panel says it's done, not that an unfinished item was removed.
+    /// Stop pressed once everything is moved: the panel says it's done, not that an unfinished item was removed. Also
+    /// when another item failed.
     @MainActor @Test func stopAfterTheLastItemSaysFinished() async throws {
         defer { try? fm.removeItem(at: root) }
         _ = NSApplication.shared
-        let op = FileOperation(sources: [src], destination: dest, move: true)
+        let op = FileOperation(sources: [root.appendingPathComponent("gone"), src], destination: dest, move: true)
         op.start()
         for _ in 0..<50_000 where op.counter.snapshot.files < 1 { usleep(100) }   // keeps the main thread, so the end isn't handled yet
         op.cancel()
         try await waitFor("the end") { !op.isActive }
-        #expect(op.phase == .finished && op.completed.count == 1)
+        #expect(op.phase == .finished && op.completed.count == 1 && op.errors.count == 1)
     }
 
     /// A small disk image stands in for another drive. Detach it with `detach`.
@@ -174,6 +175,27 @@ import Testing
         #expect(try String(contentsOf: first, encoding: .utf8) == "only")
         #expect(try fm.contentsOfDirectory(atPath: folder.path) == ["a"])
         #expect(!fm.fileExists(atPath: src.path))
+    }
+
+    /// Pause holds the deletion of the originals too, in the middle of a folder.
+    @Test func pauseHoldsDeletingTheOriginals() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        for i in 0..<2000 { fm.createFile(atPath: src.path + "/f\(i)", contents: nil) }
+        let first = root.appendingPathComponent("first.txt"), control = OperationControl(), src = src
+        try Data("x".utf8).write(to: first)
+        let move = Task.detached {
+            TransferEngine.run(sources: [first, src], dest: mount, move: true, control: control, counter: ProgressCounter())
+        }
+        for _ in 0..<50_000 where fm.fileExists(atPath: first.path) { usleep(100) }
+        control.pause()   // now "src" is being deleted, the folder itself last
+        let there = fm.fileExists(atPath: src.path)
+        usleep(300_000)
+        #expect(fm.fileExists(atPath: src.path) == there)
+        control.resume()
+        let r = await move.value
+        #expect(r.errors.isEmpty && !fm.fileExists(atPath: src.path))
     }
 
     /// A move to another drive deletes only what it copied: a folder it couldn't read stays at the source, with
@@ -730,23 +752,27 @@ import Testing
         #expect(!marked(outside))
     }
 
-    /// Extract Here names the files that are damaged in a zip. The odd archive name must reach the check as it is.
+    /// Extract Here names the files that are damaged in a zip, or just says so when the check can't tell which. The odd
+    /// archive name must reach the check as it is.
     @MainActor @Test func extractReportsDamagedZip() async throws {
         defer { try? fm.removeItem(at: root) }
         let good = dest.appendingPathComponent("a1.zip"), bad = dest.appendingPathComponent("it's a[1] $HOME.zip")
+        let worse = dest.appendingPathComponent("worse.zip")
         try Data("hello".utf8).write(to: src.appendingPathComponent("æ.txt"))
         #expect(Shell.run("/usr/bin/zip", ["-0", "-q", good.path, "æ.txt"], cwd: src).status == 0)
         _ = NSApplication.shared
         var bytes = try Data(contentsOf: good)
         bytes.replaceSubrange(try #require(bytes.range(of: Data("hello".utf8))), with: Data("hellp".utf8))
         try bytes.write(to: bad)
-        for (archive, damaged) in [(good, false), (bad, true)] {
+        bytes[18] |= 128   // the size in the file's own header: tar looks for more than there is, and gives up
+        try bytes.write(to: worse)
+        for (archive, end) in [(good, nil), (bad, ":\næ.txt"), (worse, "some files may be wrong or incomplete.")] {
             let window = NSWindow(), model = WindowModel(location: .folder(dest))
             model.attach(window)
             defer { model.teardown() }
             model.activeTab.extract(archive)
             try await waitFor("the extraction") { window.undoManager?.canUndo == true }
-            #expect(damaged ? model.errorMessage?.hasSuffix(":\næ.txt") == true : model.errorMessage == nil, "\(model.errorMessage ?? "no message")")
+            #expect(end.map { model.errorMessage?.hasSuffix($0) == true } ?? (model.errorMessage == nil), "\(model.errorMessage ?? "no message")")
             #expect(fm.fileExists(atPath: archive.deletingPathExtension().path + "/æ.txt"))
         }
     }
