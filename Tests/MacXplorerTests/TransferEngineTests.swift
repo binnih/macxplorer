@@ -752,8 +752,8 @@ import Testing
         #expect(!marked(outside))
     }
 
-    /// Extract Here names the files that are damaged in a zip, or just says so when the check can't tell which. The odd
-    /// archive name must reach the check as it is.
+    /// Extract Here names the files that are damaged in a zip. When the check gives up it doesn't call the zip damaged, since
+    /// good ones can do that too. The odd archive name must reach the check as it is.
     @MainActor @Test func extractReportsDamagedZip() async throws {
         defer { try? fm.removeItem(at: root) }
         let good = dest.appendingPathComponent("a1.zip"), bad = dest.appendingPathComponent("it's a[1] $HOME.zip")
@@ -766,7 +766,7 @@ import Testing
         try bytes.write(to: bad)
         bytes[18] |= 128   // the size in the file's own header: tar looks for more than there is, and gives up
         try bytes.write(to: worse)
-        for (archive, end) in [(good, nil), (bad, ":\næ.txt"), (worse, "some files may be wrong or incomplete.")] {
+        for (archive, end) in [(good, nil), (bad, ":\næ.txt"), (worse, "“worse.zip” was extracted, but it couldn’t be checked completely. Some files may be wrong or incomplete.")] {
             let window = NSWindow(), model = WindowModel(location: .folder(dest))
             model.attach(window)
             defer { model.teardown() }

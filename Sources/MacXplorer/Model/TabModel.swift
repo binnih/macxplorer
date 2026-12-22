@@ -1033,11 +1033,12 @@ final class TabModel: Identifiable {
                     let check = Shell.run("/bin/sh", ["-c", "LC_ALL=en_US.UTF-8 /usr/bin/tar -xOf \"$0\" > /dev/null", url.path])
                     let wrong = check.output.components(separatedBy: "\n").filter { $0.contains("bad CRC") }
                     if !wrong.isEmpty {
-                        damage = "at least these files are wrong or incomplete:\n"
+                        damage = "is damaged. It was extracted, but at least these files are wrong or incomplete:\n"
                             + wrong.map { $0.components(separatedBy: ": ZIP bad CRC")[0] }.joined(separator: "\n")
                     } else if check.status != 0 && !check.output.contains("Mac metadata") {
-                        // tar can give up before it names a file. "Mac metadata" is only its own size limit, not damage.
-                        damage = "some files may be wrong or incomplete."
+                        // tar can give up before it names a file, also on good zips: those over 4 GB from older Macs. "Mac
+                        // metadata" is only a size limit of its own; it still checks the rest.
+                        damage = "was extracted, but it couldn’t be checked completely. Some files may be wrong or incomplete."
                     }
                 }
             } else {
@@ -1057,7 +1058,7 @@ final class TabModel: Identifiable {
                 if dir.path == self.location.folderURL?.path { self.pendingSelection = [out.path] }
                 self.reload()
                 if let damage {
-                    self.window?.showError("“\(url.lastPathComponent)” is damaged. It was extracted, but \(damage)")
+                    self.window?.showError("“\(url.lastPathComponent)” \(damage)")
                 }
             }
         }
