@@ -1026,13 +1026,13 @@ final class TabModel: Identifiable {
             } else if url.pathExtension.lowercased() == "zip" {
                 try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
                 r = Shell.run("/usr/bin/ditto", ["-x", "-k", url.path, out.path])
-                // ditto doesn't notice that a file came out wrong; unzip does, and answers 2. It reads the name as a
-                // pattern, where "a[1].zip" would mean "a1.zip", so those signs go in brackets. Not after a failure: for a zip
-                // with a password, unzip would wait for it in the Terminal the app was started from.
+                // ditto doesn't notice that a file came out wrong; tar does, and is much faster at it than unzip. Not after a
+                // failure: for a zip with a password, tar would wait for it in the Terminal the app was started from.
                 if r.status == 0 {
-                    let name = url.lastPathComponent.replacingOccurrences(of: "[\\[*?]", with: "[$0]", options: .regularExpression)
-                    let check = Shell.run("/usr/bin/unzip", ["-tqq", dir.path + "/" + name])
-                    if check.status == 2 { damage = check.output }
+                    // Without a language, which an app from Finder doesn't have, tar garbles names like "æ.txt".
+                    let check = Shell.run("/bin/sh", ["-c", "LC_ALL=en_US.UTF-8 /usr/bin/tar -xOf \"$0\" > /dev/null", url.path])
+                    let wrong = check.output.components(separatedBy: "\n").filter { $0.contains("bad CRC") }
+                    if !wrong.isEmpty { damage = wrong.map { $0.components(separatedBy: ": ZIP bad CRC")[0] }.joined(separator: "\n") }
                 }
             } else {
                 try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)

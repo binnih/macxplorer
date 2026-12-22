@@ -183,9 +183,10 @@ enum TransferEngine {
             result.errors.append("The originals were kept, because the copies may not have been saved: \(error.localizedDescription)")
             return result
         }
+        _ = control.checkpoint()   // Pause holds this last step too; after Stop, what was copied is still moved
         for (item, stamps, skipped) in copied {
             if !removeCopied(item, stamps, skipped: skipped) {
-                result.errors.append("Moved “\(item.src.lastPathComponent)”, but some items weren’t copied, were changed during the move, no longer had their copy or couldn’t be removed, and were left in the original location.")
+                result.errors.append("“\(item.src.lastPathComponent)” wasn’t moved completely: some items weren’t copied, were changed during the move, no longer had their copy or couldn’t be removed, and were left in the original location.")
             }
             // Without its copy the item wasn't moved, so its star and bookmark stay with the original.
             if FileNaming.occupied(item.target.path) { result.pairs.append((item.src, item.target)) }
@@ -682,7 +683,7 @@ final class FileOperation: Identifiable {
         endDate = Date()
         completed = result.pairs
         errors = result.errors
-        if control.isCancelled { phase = .cancelled }
+        if control.isCancelled && result.pairs.count < sources.count { phase = .cancelled }   // else Stop came too late
         else if result.pairs.isEmpty && !result.errors.isEmpty { phase = .failed }
         else { phase = .finished }
         onFinish?(self)

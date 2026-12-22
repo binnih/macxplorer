@@ -62,6 +62,18 @@ import Testing
         #expect(try String(contentsOf: dest.appendingPathComponent("src/sub/a.txt"), encoding: .utf8) == "hello")
     }
 
+    /// Stop pressed once everything is moved: the panel says it's done, not that an unfinished item was removed.
+    @MainActor @Test func stopAfterTheLastItemSaysFinished() async throws {
+        defer { try? fm.removeItem(at: root) }
+        _ = NSApplication.shared
+        let op = FileOperation(sources: [src], destination: dest, move: true)
+        op.start()
+        for _ in 0..<50_000 where op.counter.snapshot.files < 1 { usleep(100) }   // keeps the main thread, so the end isn't handled yet
+        op.cancel()
+        try await waitFor("the end") { !op.isActive }
+        #expect(op.phase == .finished && op.completed.count == 1)
+    }
+
     /// A small disk image stands in for another drive. Detach it with `detach`.
     private func attachDrive(format: String = "APFS") throws -> URL {
         let image = root.appendingPathComponent("drive.dmg")
@@ -718,11 +730,12 @@ import Testing
         #expect(!marked(outside))
     }
 
-    /// Extract Here says so when a file in a zip is damaged, and doesn't check "a1.zip" when asked about "a[1].zip".
+    /// Extract Here names the files that are damaged in a zip. The odd archive name must reach the check as it is.
     @MainActor @Test func extractReportsDamagedZip() async throws {
         defer { try? fm.removeItem(at: root) }
-        let good = dest.appendingPathComponent("a1.zip"), bad = dest.appendingPathComponent("a[1].zip")
-        #expect(Shell.run("/usr/bin/zip", ["-0", "-q", good.path, "a.txt"], cwd: src.appendingPathComponent("sub")).status == 0)
+        let good = dest.appendingPathComponent("a1.zip"), bad = dest.appendingPathComponent("it's a[1] $HOME.zip")
+        try Data("hello".utf8).write(to: src.appendingPathComponent("æ.txt"))
+        #expect(Shell.run("/usr/bin/zip", ["-0", "-q", good.path, "æ.txt"], cwd: src).status == 0)
         _ = NSApplication.shared
         var bytes = try Data(contentsOf: good)
         bytes.replaceSubrange(try #require(bytes.range(of: Data("hello".utf8))), with: Data("hellp".utf8))
@@ -733,8 +746,8 @@ import Testing
             defer { model.teardown() }
             model.activeTab.extract(archive)
             try await waitFor("the extraction") { window.undoManager?.canUndo == true }
-            #expect((model.errorMessage?.contains("a.txt") == true) == damaged, "\(model.errorMessage ?? "no message")")
-            #expect(fm.fileExists(atPath: archive.deletingPathExtension().path + "/a.txt"))
+            #expect(damaged ? model.errorMessage?.hasSuffix(":\næ.txt") == true : model.errorMessage == nil, "\(model.errorMessage ?? "no message")")
+            #expect(fm.fileExists(atPath: archive.deletingPathExtension().path + "/æ.txt"))
         }
     }
 
