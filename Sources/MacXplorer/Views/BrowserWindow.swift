@@ -627,7 +627,7 @@ struct DialogsModifier: ViewModifier {
                 Button("Delete", role: .destructive) { model.activeTab.deletePermanently(model.deleteURLs) }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("If you delete an item, it will be permanently lost.")
+                Text((model.deleteNoTrash ? "This drive has no Trash. " : "") + "If you delete an item, it will be permanently lost.")
             }
             .alert("Empty all items from Trash?", isPresented: $model.emptyTrashPrompt) {
                 Button("Empty Trash", role: .destructive) { model.activeTab.emptyTrash() }

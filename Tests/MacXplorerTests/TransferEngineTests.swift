@@ -88,9 +88,14 @@ import Testing
     }
 
     /// Keeps the main thread answering meanwhile: macOS asks this process too before it unmounts, and waits 10 s for it.
+    /// On its own thread: when every test waits here at once, the shared queue has no thread left to run it.
     private func detach(_ mount: URL) {
         let done = DispatchGroup()
-        DispatchQueue.global().async(group: done) { _ = Shell.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
+        done.enter()
+        Thread.detachNewThread {
+            _ = Shell.run("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
+            done.leave()
+        }
         while done.wait(timeout: .now() + 0.01) == .timedOut { RunLoop.current.run(until: Date()) }
     }
 
@@ -932,6 +937,68 @@ import Testing
         #expect(model.toast?.message == "“c.txt” moved to trash")
         tab.createFolder(named: "new")   // its undo step is added a moment later
         try await waitFor("the newer step") { model.toast == nil }
+    }
+
+    /// Stands in for a drive without a Trash. A disk image can't: macOS makes a Trash on every one it can write to.
+    private final class NoTrash: FileManager {
+        override func trashItem(at url: URL, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?) throws {
+            throw CocoaError(.featureUnsupported)
+        }
+    }
+
+    /// Move to Trash on a drive without one asks to delete permanently, and deletes nothing itself.
+    @MainActor @Test func trashOnDriveWithoutOneAsksToDelete() async throws {
+        defer { try? fm.removeItem(at: root) }
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(src))
+        model.attach(window)
+        defer { model.teardown() }
+        let um = try #require(window.undoManager)
+        let tab = model.activeTab, noTrash = NoTrash(), f = src.appendingPathComponent("sub/a.txt")
+
+        await tab.trash([f], fm: noTrash)?.value
+        #expect(model.deletePrompt && model.deleteNoTrash && model.deleteURLs == [f])
+        #expect(model.errorMessage == nil && !um.canUndo && fm.fileExists(atPath: f.path))
+
+        // A prompt that is already open keeps its items: this one is reported as an error instead.
+        let other = [root.appendingPathComponent("other")]
+        model.confirmDeletePermanently(other)
+        await tab.trash([f], fm: noTrash)?.value
+        #expect(model.deleteURLs == other && !model.deleteNoTrash && model.errorMessage != nil)
+
+        // Undo (no toast) only reports the error: a folder it made may hold newer files by now.
+        model.deletePrompt = false
+        model.errorMessage = nil
+        await tab.trash([f], toast: false, fm: noTrash)?.value
+        #expect(!model.deletePrompt && model.errorMessage != nil)
+    }
+
+    /// A read-only disk has no Trash either, but can't delete: an error, also for the other items trashed with it.
+    @MainActor @Test func trashOnReadOnlyDiskIsAnError() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = root.appendingPathComponent("drive"), f = mount.appendingPathComponent("a.txt")
+        defer { detach(mount) }
+        // In the background, so the other tests on the main thread don't time out meanwhile.
+        let attached = try await Task.detached {
+            _ = try attachDrive()
+            try Data("x".utf8).write(to: f)
+            detach(mount)
+            return Shell.run("/usr/bin/hdiutil", ["attach", root.path + "/drive.dmg", "-readonly", "-mountpoint", mount.path, "-nobrowse"])
+        }.value
+        try #require(attached.status == 0, "\(attached.output)")
+
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(mount))
+        model.attach(window)
+        defer { model.teardown() }
+
+        await model.activeTab.trash([f])?.value
+        #expect(!model.deletePrompt && model.errorMessage != nil)
+        model.errorMessage = nil
+        await model.activeTab.trash([src, f], fm: NoTrash())?.value
+        #expect(!model.deletePrompt && model.errorMessage != nil && fm.fileExists(atPath: src.path))
     }
 
     @Test func ancestorNeedsWholeFolderName() {

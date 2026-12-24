@@ -28,6 +28,7 @@ final class WindowModel {
     @ObservationIgnored var renameURL: URL?
     var deletePrompt = false
     var deleteURLs: [URL] = []
+    var deleteNoTrash = false   // asked instead of Move to Trash, on a drive that has none
     var emptyTrashPrompt = false
     var errorMessage: String?
     var properties: PropertiesRequest?
@@ -149,10 +150,11 @@ final class WindowModel {
         renamePrompt = true
     }
 
-    func confirmDeletePermanently(_ urls: [URL]? = nil) {
+    func confirmDeletePermanently(_ urls: [URL]? = nil, noTrash: Bool = false) {
         let list = urls ?? activeTab.selectedItems.map(\.url)
         guard !list.isEmpty else { return }
         deleteURLs = list
+        deleteNoTrash = noTrash
         deletePrompt = true
     }
 

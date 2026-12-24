@@ -738,9 +738,9 @@ final class TabModel: Identifiable {
     func trashSelection() { trash(selectedItems.map(\.url)) }
 
     /// Returns the work, which runs in the background. `name` names its undo step: the undo of "New Folder" trashes
-    /// the folder, and its redo must still read "Redo New Folder".
+    /// the folder, and its redo must still read "Redo New Folder". Tests pass their own `fm`.
     @discardableResult
-    func trash(_ urls: [URL], toast: Bool = true, name: String = "Move to Trash") -> Task<Void, Never>? {
+    func trash(_ urls: [URL], toast: Bool = true, name: String = "Move to Trash", fm: FileManager = .default) -> Task<Void, Never>? {
         guard !urls.isEmpty else { return nil }
         if location.isTrash && urls.allSatisfy({ $0.deletingLastPathComponent().path == Location.trashURL.path }) {
             window?.confirmDeletePermanently(urls)
@@ -755,18 +755,21 @@ final class TabModel: Identifiable {
         Operations.shared.running += 1
         trashed.task = Task {
             // Off the main thread: on a network share each item waits on the server.
-            let (pairs, errors) = await Task.detached { () -> ([(URL, URL)], [String]) in
-                var pairs: [(URL, URL)] = [], errors: [String] = []
+            let (pairs, noTrash, errors) = await Task.detached { () -> ([(URL, URL)], [URL], [String]) in
+                var pairs: [(URL, URL)] = [], noTrash: [URL] = [], errors: [String] = []
                 for u in urls {
                     var out: NSURL?
                     do {
-                        try FileManager.default.trashItem(at: u, resultingItemURL: &out)
+                        try fm.trashItem(at: u, resultingItemURL: &out)
                         if let o = out as URL? { pairs.append((u, o)) }
                     } catch {
+                        // A read-only disk gives this error too, but nothing can be deleted there.
+                        if (error as? CocoaError)?.code == .featureUnsupported,
+                           (try? u.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly != true { noTrash.append(u) }
                         errors.append("\(u.lastPathComponent): \(error.localizedDescription)")
                     }
                 }
-                return (pairs, errors)
+                return (pairs, noTrash, errors)
             }.value
             Operations.shared.running -= 1
             trashed.pairs = pairs
@@ -776,7 +779,14 @@ final class TabModel: Identifiable {
                 window?.showToast(pairs.count == 1 ? "“\(pairs[0].0.lastPathComponent)” moved to trash"
                                                    : "\(pairs.count) items moved to trash", undo: true)
             }
-            if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
+            // Many network drives have no Trash: offer to delete instead, like Finder. Not for Undo (no toast): a folder
+            // it made may hold newer files by now. Never while a delete prompt is open, since its items would change
+            // just as the user clicks Delete.
+            if toast && !noTrash.isEmpty && noTrash.count == errors.count && window?.deletePrompt == false {
+                window?.confirmDeletePermanently(noTrash, noTrash: true)
+            } else if !errors.isEmpty {
+                window?.showError(errors.joined(separator: "\n"))
+            }
             window?.reloadAllTabs()
         }
         return trashed.task
