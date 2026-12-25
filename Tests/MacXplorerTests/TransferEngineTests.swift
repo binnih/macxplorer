@@ -860,7 +860,7 @@ import Testing
     }
 
     /// Recent keeps the cloud folders kept in ~/Library (iCloud Drive, OneDrive…) and puts the newest first. The rest
-    /// of ~/Library and hidden items stay out.
+    /// of ~/Library, hidden items and node_modules stay out.
     @Test func recentKeepsCloudFilesNewestFirst() {
         let tag = "   kMDItemLastUsedDate = "
         let output = [
@@ -869,6 +869,7 @@ import Testing
             "/Users/u/Library/Mobile Documents/com~apple~CloudDocs/list.txt\(tag)2026-02-01 09:00:00 +0000",
             "/Users/u/Library/Caches/x.db\(tag)2026-04-01 09:00:00 +0000",
             "/Users/u/.config/y\(tag)2026-04-01 09:00:00 +0000",
+            "/Users/u/site/node_modules/pkg/index.js\(tag)2026-04-01 09:00:00 +0000",
             "/Users/u/Music/Library/song.mp3\(tag)2026-01-01 09:00:00 +0000",
             "/Users/u/no-date.txt\(tag)(null)",
         ].joined(separator: "\n")

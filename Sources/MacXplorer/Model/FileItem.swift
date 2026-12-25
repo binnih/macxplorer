@@ -403,8 +403,8 @@ enum Loader {
     }
 
     /// The newest of `mdfind -attr kMDItemLastUsedDate` lines ("<path>   kMDItemLastUsedDate = 2026-11-21 23:01:06 +0000").
-    /// Leaves out hidden items and ~/Library, apart from the iCloud Drive and cloud storage (OneDrive, Dropbox…)
-    /// folders kept there.
+    /// Leaves out hidden items, what is in node_modules folders and ~/Library, apart from the iCloud Drive and
+    /// cloud storage (OneDrive, Dropbox…) folders kept there.
     static func recentPaths(_ output: String, home: String, limit: Int) -> [(String, Date)] {
         let marker = "   kMDItemLastUsedDate = ", library = home + "/Library/"
         let dates = DateFormatter()
@@ -415,7 +415,7 @@ enum Loader {
             guard let m = line.range(of: marker, options: .backwards), let date = dates.date(from: String(line[m.upperBound...]))
             else { continue }
             let path = String(line[..<m.lowerBound])
-            guard path.hasPrefix("/"), !path.contains("/.") else { continue }
+            guard path.hasPrefix("/"), !path.contains("/."), !path.contains("/node_modules/") else { continue }
             if path.hasPrefix(library) && !path.hasPrefix(library + "Mobile Documents/") && !path.hasPrefix(library + "CloudStorage/") {
                 continue
             }
