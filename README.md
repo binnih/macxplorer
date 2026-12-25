@@ -50,6 +50,14 @@ This creates `build/MacXplorer.app`. Options:
 
 `build.sh` uses the macOS 26 SDK from the Command Line Tools by default. To use another SDK, set `SDKROOT`, for example `SDKROOT=$(xcrun --show-sdk-path) ./build.sh`.
 
+Run the tests with the same SDK. With only the Command Line Tools installed, plain `swift test` may pick a newer SDK that doesn't build:
+
+```bash
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk swift test
+```
+
+GitHub runs them too, on every pull request and every push to `main`.
+
 ## Project layout
 
 ```
