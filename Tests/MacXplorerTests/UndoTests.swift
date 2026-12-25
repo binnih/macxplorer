@@ -9,7 +9,7 @@ import Testing
 }
 
 /// Moves as the app runs them: through a window's tabs, its undo manager and the transfer engine.
-@MainActor @Suite struct UndoTests {
+@MainActor @Suite(.serialized) struct UndoTests {
     let fm = FileManager.default
 
     /// Move a.txt from A to B, put a new a.txt in A, undo (the moved file comes back as "a (2).txt"), redo:

@@ -5,7 +5,8 @@ import Testing
 @testable import MacXplorer
 
 /// The copy engine writes and deletes user files, so its main paths are checked on a real temp folder.
-@Suite struct TransferEngineTests {
+/// One at a time: many tests block the few threads Swift tasks share, so together they starve each other and time out.
+@Suite(.serialized) struct TransferEngineTests {
     let fm = FileManager.default
     let root: URL, src: URL, dest: URL
 
