@@ -77,10 +77,10 @@ import Testing
     }
 
     /// A small disk image stands in for another drive. Detach it with `detach`.
-    private func attachDrive(format: String = "APFS") throws -> URL {
+    private func attachDrive(format: String = "APFS", size: String = "20m") throws -> URL {
         let image = root.appendingPathComponent("drive.dmg")
         let mount = root.appendingPathComponent("drive")
-        let made = Shell.run("/usr/bin/hdiutil", ["create", "-size", "20m", "-fs", format, "-volname", "MXTEST", image.path])
+        let made = Shell.run("/usr/bin/hdiutil", ["create", "-size", size, "-fs", format, "-volname", "MXTEST", image.path])
         try #require(made.status == 0, "hdiutil create: \(made.output)")
         let attached = Shell.run("/usr/bin/hdiutil", ["attach", image.path, "-mountpoint", mount.path, "-nobrowse"])
         try #require(attached.status == 0, "hdiutil attach: \(attached.output)")
@@ -136,6 +136,63 @@ import Testing
         #expect((try? Data(contentsOf: mount.appendingPathComponent("src/big.bin"))) == big)
     }
 
+    /// Half-way through a copy, which is what a crash or a lost drive would leave, nothing has the real name yet. Stop
+    /// removes it.
+    @Test(arguments: ["big.bin", ""]) func unfinishedCopyNeverHasTheRealName(_ part: String) async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive(size: "600m")
+        defer { detach(mount) }
+        let big = src.appendingPathComponent("big.bin")
+        try Data().write(to: big)
+        #expect(truncate(big.path, 500_000_000) == 0)   // big enough to be caught half-way, yet takes no space itself
+        let item = part.isEmpty ? src : src.appendingPathComponent(part)
+        let control = OperationControl(), counter = ProgressCounter()
+        let copy = Task.detached {
+            TransferEngine.run(sources: [item], dest: mount, move: false, control: control, counter: counter)
+        }
+        for _ in 0..<500_000 where counter.snapshot.bytes == 0 { usleep(10) }
+        control.pause()
+        usleep(100_000)   // lets the chunk being written finish
+        try #require(counter.snapshot.bytes < 500_000_000)
+        let there = try fm.contentsOfDirectory(atPath: mount.path).filter { !$0.hasPrefix(".") }
+        #expect(there == [item.lastPathComponent + ".partial"])
+        control.cancel()
+        #expect(await copy.value.pairs.isEmpty)
+        #expect(try fm.contentsOfDirectory(atPath: mount.path).filter { !$0.hasPrefix(".") }.isEmpty)
+    }
+
+    /// What stops a file or folder from being renamed (a lock, a rule against deleting it, no write permission) must
+    /// neither stop its copy from getting its name nor be lost, on this drive and on others. A very long name works too.
+    @Test(arguments: ["APFS", "HFS+", "ExFAT"]) func protectedItemsGetTheirNames(_ format: String) throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive(format: format)
+        defer { detach(mount) }
+        let locked = root.appendingPathComponent("locked.txt"), rule = root.appendingPathComponent("rule")
+        let readOnly = root.appendingPathComponent("readonly"), long = root.appendingPathComponent(String(repeating: "x", count: 251) + ".txt")
+        try Data("x".utf8).write(to: locked)
+        try Data("x".utf8).write(to: long)
+        for d in [rule, readOnly] { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
+        try #require(Shell.run("/bin/chmod", ["+a", "everyone deny delete", rule.path]).status == 0)
+        try #require(chmod(readOnly.path, 0o500) == 0 && chflags(locked.path, UInt32(UF_IMMUTABLE)) == 0)
+        func isLocked(_ u: URL) -> Bool { var st = stat(); return lstat(u.path, &st) == 0 && st.st_flags & UInt32(UF_IMMUTABLE) != 0 }
+        func hasRule(_ u: URL) -> Bool { Shell.run("/bin/ls", ["-lde", u.path]).output.contains("deny delete") }
+        defer {
+            for d in [root, dest, mount] {
+                chflags(d.path + "/locked.txt", 0)
+                _ = Shell.run("/bin/chmod", ["-N", d.path + "/rule"])
+            }
+        }
+
+        let sources = [locked, rule, readOnly, long]
+        for to in [dest, mount] {
+            let r = run(sources, to: to)
+            #expect(r.errors.isEmpty && r.pairs.map(\.1.lastPathComponent) == sources.map(\.lastPathComponent))
+            #expect(isLocked(to.appendingPathComponent("locked.txt")))
+            if to == dest || format != "ExFAT" { #expect(hasRule(to.appendingPathComponent("rule"))) }
+            #expect(try fm.contentsOfDirectory(atPath: to.path).filter { $0.contains(".partial") }.isEmpty)
+        }
+    }
+
     /// A drive that is lost during a move: the originals of what was already copied are still there.
     @Test func moveToALostDriveKeepsTheOriginals() async throws {
         defer { try? fm.removeItem(at: root) }
@@ -172,7 +229,8 @@ import Testing
         }
         for _ in 0..<50_000 where counter.snapshot.files < 8 { usleep(100) }
         control.pause()   // the first two are copied, and most of "src" isn't
-        for gone in ["first.txt", "folder/a"] { try fm.removeItem(at: mount.appendingPathComponent(gone)) }
+        for gone in ["first.txt", "folder.partial/a"] {   // the folder waits for its name until the drive has saved it
+            try fm.removeItem(at: mount.appendingPathComponent(gone)) }
         control.resume()
 
         let r = await move.value
@@ -236,7 +294,7 @@ import Testing
         for _ in 0..<50_000 where counter.snapshot.files < 5 { usleep(100) }
         control.pause()   // hundreds of files are left, so nothing is deleted yet
         let out = mount.appendingPathComponent("src")
-        let saved = try #require(try fm.contentsOfDirectory(atPath: out.path).first { $0.hasSuffix(".bin") })
+        let saved = try #require(try fm.contentsOfDirectory(atPath: out.path + ".partial").first { $0.hasSuffix(".bin") })
         try Data("new".utf8).write(to: src.appendingPathComponent(saved), options: .atomic)
         control.resume()
 
@@ -266,10 +324,10 @@ import Testing
         #expect(fm.fileExists(atPath: dest.appendingPathComponent("src (copy)/b.txt").path))
     }
 
-    /// When a planned name is taken before the item is copied, that item must fail without deleting or merging
+    /// When a planned name is taken before the item gets it, that item gets another one, without deleting or merging
     /// into what took it. On a case-insensitive disk "A.txt" is free while planning but taken once "a.txt" is
     /// copied, which makes that race repeatable.
-    @Test func failedItemLeavesOthersAlone() throws {
+    @Test func nameTakenMeanwhileIsLeftAlone() throws {
         defer { try? fm.removeItem(at: root) }
         guard FileNaming.occupied(src.appendingPathComponent("SUB").path) else { return }   // case-sensitive disk
         let other = root.appendingPathComponent("other")
@@ -278,11 +336,12 @@ import Testing
         try Data("b".utf8).write(to: other.appendingPathComponent("SRC/b.txt"))
 
         let files = run([src.appendingPathComponent("sub/a.txt"), other.appendingPathComponent("A.txt")], to: dest)
-        #expect(files.errors.count == 1)
+        #expect(files.errors.isEmpty && files.pairs.map(\.1.lastPathComponent) == ["a.txt", "A (copy).txt"])
         #expect(try String(contentsOf: dest.appendingPathComponent("a.txt"), encoding: .utf8) == "hello")
+        #expect(try String(contentsOf: dest.appendingPathComponent("A (copy).txt"), encoding: .utf8) == "other")
 
         let folders = run([src, other.appendingPathComponent("SRC")], to: dest)
-        #expect(folders.errors.count == 1)
+        #expect(folders.errors.isEmpty && folders.pairs.last?.1.lastPathComponent == "SRC (copy)")
         #expect(fm.fileExists(atPath: dest.appendingPathComponent("src/sub/a.txt").path))
         #expect(!fm.fileExists(atPath: dest.appendingPathComponent("src/b.txt").path))
     }
