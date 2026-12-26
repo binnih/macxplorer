@@ -34,6 +34,7 @@ struct BrowserWindowView: View {
             if old == .location && new != .location { model.activeTab.editingLocation = false }
         }
         .onChange(of: model.activeTabID) { model.activeTab.start() }
+        .onChange(of: model.activeTab.selection) { QuickLook.shared.follow(model) }
         .modifier(DialogsModifier(model: model))
     }
 

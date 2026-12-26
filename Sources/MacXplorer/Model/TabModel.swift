@@ -43,6 +43,9 @@ final class TabModel: Identifiable {
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var watcher: DispatchSourceFileSystemObject?
     @ObservationIgnored private var reloadWork: DispatchWorkItem?
+    /// Files that changed in place and must be read again.
+    @ObservationIgnored private var changedNames: Set<String> = []
+    @ObservationIgnored private var isRefreshing = false
     /// How long the last load took, in seconds.
     @ObservationIgnored private var loadTime = 0.0
     /// Something changed while a search was running: search once more when it's done.
@@ -239,6 +242,12 @@ final class TabModel: Identifiable {
         let starred = Array(Library.shared.starred)
         let count = Library.shared.countFolderItems
         let changed: @Sendable () -> Void = { [weak self] in Task { @MainActor in self?.scheduleReload() } }
+        let filesChanged: @Sendable (Set<String>) -> Void = { [weak self] names in
+            Task { @MainActor [weak self] in
+                self?.changedNames.formUnion(names)
+                self?.refreshChanged()
+            }
+        }
         loadTask?.cancel()
         isLoading = true
         let start = Date()
@@ -250,7 +259,7 @@ final class TabModel: Identifiable {
                 // deleted and made again keeps its path, but the old watch doesn't see it. While it's gone, its parent
                 // is watched for its return.
                 let watch = loc.folderURL.flatMap {
-                    Self.watch($0, changed: changed) ?? Self.watch($0.deletingLastPathComponent(), changed: changed)
+                    Self.watch($0, changed: changed, filesChanged: filesChanged) ?? Self.watch($0.deletingLastPathComponent(), changed: changed)
                 }
                 let result = Result { () throws -> [FileItem] in
                     switch loc {
@@ -280,6 +289,7 @@ final class TabModel: Identifiable {
                 self.errorMessage = Self.describe(e, loc)
             }
             self.rebuild()
+            self.refreshChanged()
             if count, case .success(let list) = result, list.contains(where: \.isDirectory) {
                 self.fillChildCounts(list, for: loc)
             }
@@ -300,17 +310,54 @@ final class TabModel: Identifiable {
     private func fillChildCounts(_ list: [FileItem], for loc: Location) {
         loadTask = Task { [weak self] in
             // Stops when the tab reloads or goes elsewhere, so counts don't pile up in a busy network folder.
-            let counted: [FileItem] = await inBackground(priority: .utility) {
-                list.map { item in
-                    guard item.isDirectory, !Task.isCancelled else { return item }
-                    var copy = item
-                    copy.childCount = FileItem.childCount(item.url)
-                    return copy
-                }
+            let counts: [URL: Int] = await inBackground(priority: .utility) {
+                var counts: [URL: Int] = [:]
+                for item in list where item.isDirectory && !Task.isCancelled { counts[item.url] = FileItem.childCount(item.url) }
+                return counts
             }
             guard let self, !Task.isCancelled, loc == self.location else { return }
-            self.items = counted
+            // Only the counts: a file may have been read again meanwhile.
+            self.items = self.items.map { item in
+                var copy = item
+                copy.childCount = counts[item.url]
+                return copy
+            }
             self.rebuild()
+        }
+    }
+
+    /// Reads the files that changed in place again, and only those: listing a big or a network folder anew is slow.
+    /// One read at a time, and none during a load, so an older answer never replaces a newer one.
+    private func refreshChanged() {
+        guard !changedNames.isEmpty, !isRefreshing, !isLoading, !closed else { return }
+        let names = changedNames, seen = watcher
+        let stale = items.filter { names.contains($0.name) }
+        changedNames = []
+        guard !stale.isEmpty else { return }
+        isRefreshing = true
+        Task {
+            let fresh: [URL: FileItem] = await inBackground(priority: .utility) {
+                var fresh: [URL: FileItem] = [:]
+                for old in stale {
+                    var url = old.url
+                    url.removeAllCachedResourceValues()
+                    guard var item = FileItem(url: url) else { continue }   // gone: the folder reloads for that
+                    item.childCount = old.childCount
+                    if item != old { fresh[old.url] = item }
+                }
+                return fresh
+            }
+            isRefreshing = false
+            if isLoading || watcher !== seen {
+                changedNames.formUnion(names)   // the folder was listed meanwhile, before or after this read
+            } else if !fresh.isEmpty {
+                items = items.map { fresh[$0.url] ?? $0 }
+                // Sorting by name is slow in a big folder, and the names are the same.
+                if sortKey == .size || sortKey == .modified { rebuild() } else if !isShowingSearchResults {
+                    displayedItems = displayedItems.map { fresh[$0.url] ?? $0 }
+                }
+            }
+            refreshChanged()
         }
     }
 
@@ -350,15 +397,25 @@ final class TabModel: Identifiable {
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.25, loadTime), execute: work)
     }
 
-    /// Calls `changed` when something in `url` is added, removed or renamed, or its drive is unplugged. Off the main
+    /// Calls `changed` when something in `url` is added, removed or renamed, or its drive is unplugged, and
+    /// `filesChanged` with the names of files in it that were written to where they are. Off the main
     /// thread, like its queue: on a share, opening and closing the folder each wait on the server.
-    private nonisolated static func watch(_ url: URL, changed: @escaping @Sendable () -> Void) -> DispatchSourceFileSystemObject? {
+    private nonisolated static func watch(_ url: URL, changed: @escaping @Sendable () -> Void,
+                                          filesChanged: (@Sendable (Set<String>) -> Void)? = nil) -> DispatchSourceFileSystemObject? {
         let fd = Darwin.open(url.path, O_EVTONLY)
         guard fd >= 0 else { return nil }
+        let queue = DispatchQueue(label: "folder-watch", qos: .utility)
         let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .link, .revoke],
-                                                            queue: .global(qos: .utility))
+                                                            queue: queue)
+        let stream = filesChanged.flatMap { FileChanges(folder: url, changed: changed, filesChanged: $0).start(on: queue) }
         src.setEventHandler(handler: changed)
-        src.setCancelHandler { Darwin.close(fd) }
+        src.setCancelHandler {
+            Darwin.close(fd)
+            guard let stream else { return }
+            FSEventStreamStop(stream)
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+        }
         src.resume()
         return src
     }
@@ -1274,4 +1331,53 @@ private struct MoveStep {
 @MainActor private final class MovedPairs {
     var pairs: [(URL, URL)] = []
     var task: Task<Void, Never>?
+}
+
+/// The files directly in a folder that were written to where they are, which watching the folder itself doesn't tell.
+/// macOS reports a write when the file is closed, and on a network drive only the writes made from this Mac.
+private final class FileChanges {
+    private let folder: String
+    private let changed: @Sendable () -> Void
+    private let filesChanged: @Sendable (Set<String>) -> Void
+
+    init(folder: URL, changed: @escaping @Sendable () -> Void, filesChanged: @escaping @Sendable (Set<String>) -> Void) {
+        // The path as macOS reports it: /private/tmp for /tmp, and with the capitals the folder really has.
+        let real = realpath(folder.path, nil)
+        self.folder = real.map { String(cString: $0) } ?? folder.path
+        free(real)
+        self.changed = changed
+        self.filesChanged = filesChanged
+    }
+
+    /// At most one call a second. The stream keeps this object until it is released.
+    func start(on queue: DispatchQueue) -> FSEventStreamRef? {
+        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: { info in
+            info.map { UnsafeRawPointer(Unmanaged<FileChanges>.fromOpaque($0).retain().toOpaque()) }
+        }, release: { info in
+            info.map { Unmanaged<FileChanges>.fromOpaque($0).release() }
+        }, copyDescription: nil)
+        let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
+            guard let info else { return }
+            let paths = paths.assumingMemoryBound(to: UnsafePointer<CChar>.self)
+            Unmanaged<FileChanges>.fromOpaque(info).takeUnretainedValue().handle((0..<count).map { (String(cString: paths[$0]), Int(flags[$0])) })
+        }
+        guard let stream = FSEventStreamCreate(nil, callback, &context, [folder] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                                               1, FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents)) else { return nil }
+        FSEventStreamSetDispatchQueue(stream, queue)
+        FSEventStreamStart(stream)
+        return stream
+    }
+
+    private func handle(_ events: [(path: String, flags: Int)]) {
+        var names: Set<String> = []
+        for (path, flags) in events {
+            if path == folder {
+                if flags & kFSEventStreamEventFlagMustScanSubDirs != 0 { changed() }   // too much at once: events were dropped
+            } else if flags & (kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagItemInodeMetaMod) != 0,
+                      (path as NSString).deletingLastPathComponent == folder {   // events come from subfolders too
+                names.insert((path as NSString).lastPathComponent)
+            }
+        }
+        if !names.isEmpty { filesChanged(names) }
+    }
 }
