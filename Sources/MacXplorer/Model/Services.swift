@@ -439,18 +439,39 @@ private final class IconBox: @unchecked Sendable {
 // MARK: - Quick Look (space bar, like GNOME's Sushi previewer)
 
 @MainActor
-final class QuickLook: NSObject, QLPreviewPanelDataSource {
+final class QuickLook: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     static let shared = QuickLook()
     private var urls: [URL] = []
+    /// The window whose selection is shown.
+    private weak var window: WindowModel?
 
-    func toggle(_ urls: [URL]) {
+    func toggle(_ window: WindowModel) {
         guard let panel = QLPreviewPanel.shared() else { return }
         if panel.isVisible { panel.orderOut(nil); return }
-        guard !urls.isEmpty else { return }
-        self.urls = urls
+        let selected = window.activeTab.selectedItems.map(\.url)
+        guard !selected.isEmpty else { return }
+        self.window = window
+        urls = selected
         panel.dataSource = self
+        panel.delegate = self
         panel.reloadData()
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    /// Shows the window's new selection, if its preview is open. With nothing selected, the last item stays.
+    func follow(_ window: WindowModel) {
+        guard window === self.window, QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible else { return }
+        let selected = window.activeTab.selectedItems.map(\.url)
+        guard !selected.isEmpty, selected != urls else { return }
+        let shown = panel.currentPreviewItem?.previewItemURL
+        urls = selected
+        panel.reloadData()
+        panel.currentPreviewItemIndex = selected.firstIndex { $0 == shown } ?? 0
+    }
+
+    /// The preview has the keyboard while it's open: arrow keys it has no use for move the selection behind it.
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        MainActor.assumeIsolated { event.type == .keyDown && window?.moveSelection(event) == true }
     }
 
     nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {

@@ -679,6 +679,79 @@ import Testing
         }
     }
 
+    /// A file written to where it is shows its new size and date, in a list by name and by size, and keeps its place in the selection.
+    @MainActor @Test func showsChangesInPlace() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let small = src.appendingPathComponent("small.txt"), big = src.appendingPathComponent("big.txt")
+        try Data(count: 10).write(to: small)
+        try Data(count: 1000).write(to: big)
+        let tab = TabModel(location: .folder(src), window: nil)
+        tab.start()
+        defer { tab.close() }
+        func size(_ name: String) -> Int64? { tab.displayedItems.first { $0.name == name }?.size }
+        func append(_ count: Int, to url: URL) throws {
+            let h = try FileHandle(forWritingTo: url)
+            try h.seekToEnd()
+            try h.write(contentsOf: Data(count: count))
+            try h.close()
+        }
+        try await waitFor("the folder") { size("small.txt") == 10 && !tab.isLoading }
+        tab.selection = [try #require(tab.displayedItems.first { $0.name == "small.txt" }).url]
+        try append(5, to: small)
+        try await waitFor("the new size") { size("small.txt") == 15 }
+        #expect(tab.selectedItems.map(\.size) == [15])
+
+        tab.sortKey = .size
+        tab.sortAscending = true
+        defer { tab.sortKey = .name }
+        try append(5000, to: small)
+        try await waitFor("the new order") { tab.displayedItems.last?.name == "small.txt" && size("small.txt") == 5015 }
+
+        let old = Date(timeIntervalSince1970: 1_000_000_000)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: big.path)
+        try await waitFor("the new date") { tab.displayedItems.first { $0.name == "big.txt" }?.modified == old }
+    }
+
+    /// Arrow keys that the Quick Look preview passes on move the selection behind it.
+    @MainActor @Test(arguments: [ViewMode.list, .grid]) func previewKeysMoveSelection(mode: ViewMode) async throws {
+        defer { try? fm.removeItem(at: root) }
+        _ = NSApplication.shared
+        for n in ["1.txt", "2.txt", "3.txt"] { try Data(n.utf8).write(to: dest.appendingPathComponent(n)) }
+        let model = WindowModel(location: .folder(dest)), tab = model.activeTab
+        tab.viewMode = mode
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: BrowserWindowView(model: model))
+        window.makeKeyAndOrderFront(nil)
+        model.attach(window)
+        model.start()
+        defer { model.teardown(); window.orderOut(nil) }
+        try await waitFor("the folder") { tab.displayedItems.count == 3 && !tab.isLoading }
+        tab.moveCursor(to: 0, extend: false)
+        if mode == .list {
+            func tables(_ v: NSView) -> [NSTableView] { (v as? NSTableView).map { [$0] } ?? v.subviews.flatMap(tables) }
+            try await waitFor("the table") { tables(window.contentView!).contains { $0.numberOfRows == 3 && $0.selectedRow == 0 } }
+            window.makeFirstResponder(tables(window.contentView!).first { $0.numberOfRows == 3 && $0.selectedRow == 0 })
+        } else {
+            window.makeFirstResponder(nil)
+            try await waitFor("the grid") { tab.gridColumns >= 3 }
+        }
+
+        // Not in the real preview: opening it ends the test process.
+        func press(_ code: UInt16, _ key: Int) throws -> Bool {
+            let c = String(UnicodeScalar(key)!)
+            return model.moveSelection(try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .numericPad], timestamp: 0,
+                                                                     windowNumber: 0, context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code)))
+        }
+        let next = mode == .list ? (125, NSDownArrowFunctionKey) : (124, NSRightArrowFunctionKey)
+        let back = mode == .list ? (126, NSUpArrowFunctionKey) : (123, NSLeftArrowFunctionKey)
+        for (key, name) in [(next, "2.txt"), (next, "3.txt"), (back, "2.txt")] {
+            #expect(try press(UInt16(key.0), key.1))
+            try await waitFor("\(name)") { tab.selectedItems.map(\.name) == [name] }
+        }
+        #expect(try !press(36, 13))   // Return stays with the preview
+    }
+
     /// Changes in the folder don't restart a running search over and over: it finishes, then runs once more.
     @MainActor @Test func searchFinishesInABusyFolder() async throws {
         defer { try? fm.removeItem(at: root) }

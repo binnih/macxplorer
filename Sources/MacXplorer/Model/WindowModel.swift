@@ -320,25 +320,12 @@ final class WindowModel {
             if tab.searchActive { tab.endSearch() } else { tab.selection = [] }
             return true
         case (36, []), (76, []): tab.openSelection(); return true          // Return / Enter
-        case (49, []): QuickLook.shared.toggle(tab.selectedItems.map(\.url)); return true  // Space
+        case (49, []): QuickLook.shared.toggle(self); return true  // Space
         default: break
         }
 
-        // Grid keyboard navigation (the list view's table handles its own).
-        let contentIsTable = win.firstResponder is NSTableView
-        if tab.viewMode == .grid && !contentIsTable && flags.subtracting(.shift).isEmpty {
-            let ext = flags.contains(.shift)
-            let cols = max(tab.gridColumns, 1)
-            switch code {
-            case 123: tab.moveCursor(-1, extend: ext); return true
-            case 124: tab.moveCursor(1, extend: ext); return true
-            case 125: tab.moveCursor(cols, extend: ext); return true
-            case 126: tab.moveCursor(-cols, extend: ext); return true
-            case 115: tab.moveCursor(to: 0, extend: ext); return true
-            case 119: tab.moveCursor(to: tab.displayedItems.count - 1, extend: ext); return true
-            default: break
-            }
-        }
+        // The list view's table handles its own keys.
+        if !(win.firstResponder is NSTableView) && moveInGrid(code, flags) { return true }
 
         // Type-ahead: just start typing to search, like GNOME Files.
         if flags.subtracting(.shift).isEmpty, tab.canSearch, let chars = e.characters, !chars.isEmpty,
@@ -347,5 +334,34 @@ final class WindowModel {
             return true
         }
         return false
+    }
+
+    /// Grid keyboard navigation.
+    private func moveInGrid(_ code: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
+        let tab = activeTab
+        guard tab.viewMode == .grid, flags.subtracting(.shift).isEmpty else { return false }
+        let ext = flags.contains(.shift)
+        let cols = max(tab.gridColumns, 1)
+        switch code {
+        case 123: tab.moveCursor(-1, extend: ext)
+        case 124: tab.moveCursor(1, extend: ext)
+        case 125: tab.moveCursor(cols, extend: ext)
+        case 126: tab.moveCursor(-cols, extend: ext)
+        case 115: tab.moveCursor(to: 0, extend: ext)
+        case 119: tab.moveCursor(to: tab.displayedItems.count - 1, extend: ext)
+        default: return false
+        }
+        return true
+    }
+
+    /// An arrow key pressed in the Quick Look preview.
+    func moveSelection(_ e: NSEvent) -> Bool {
+        guard (123...126).contains(e.keyCode), let win = nsWindow, win.attachedSheet == nil else { return false }
+        if let table = win.firstResponder as? NSTableView {
+            guard e.keyCode >= 125 else { return false }   // up and down
+            table.keyDown(with: e)
+            return true
+        }
+        return moveInGrid(e.keyCode, e.modifierFlags.intersection([.command, .option, .control, .shift]))
     }
 }
