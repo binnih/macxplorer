@@ -106,26 +106,40 @@ import Testing
         #expect(lib.bookmarks == [b.appendingPathComponent("proj").path])
     }
 
-    /// Asking for the same name twice in a row: the field has it both times (it was empty the second time).
-    @Test func renameFieldHasTheNameEachTime() async throws {
+    /// Renaming through the question: its field has the name each time (it was empty when the name was the same as last
+    /// time), and what is typed there is used, after the question about a changed extension.
+    @Test func renameQuestions() async throws {
+        let root = fm.temporaryDirectory.appendingPathComponent("macxplorer-undo-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let a = root.appendingPathComponent("a.txt")
+        try Data("x".utf8).write(to: a)
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        let model = WindowModel(location: .folder(fm.temporaryDirectory))
+        let model = WindowModel(location: .folder(root))
         window.contentView = NSHostingView(rootView: Color.clear.modifier(DialogsModifier(model: model)))
+        model.attach(window)
         window.orderFrontRegardless()
-        defer { window.close() }
+        defer { model.teardown(); window.close() }
         func views(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(views) }
-        func shown() -> [NSView] { window.attachedSheet?.contentView.map(views) ?? [] }
-        for time in 1...2 {
-            model.promptRename(fm.temporaryDirectory.appendingPathComponent("a.txt"))
-            func field() -> String? { shown().compactMap { $0 as? NSTextField }.first { $0.isEditable }?.stringValue }
-            for _ in 0..<250 where field() != "a.txt" { try await Task.sleep(for: .milliseconds(20)) }
-            #expect(field() == "a.txt", "time \(time): \(shown().map { "\(type(of: $0)) \(($0 as? NSControl)?.stringValue ?? "")" })")
-            let cancel = shown().compactMap { $0 as? NSButton }.first { $0.title == "Cancel" }
-            try #require(cancel).performClick(nil)
-            try await waitFor("the end of the question") { window.attachedSheet == nil && !model.renamePrompt }
+        func shown<V: NSView>(_: V.Type) -> [V] { (window.attachedSheet?.contentView.map(views) ?? []).compactMap { $0 as? V } }
+        func field() -> NSTextField? { shown(NSTextField.self).first(where: \.isEditable) }
+        func press(_ title: String) async throws {
+            try await waitFor(title) { shown(NSButton.self).contains { $0.title == title } }
+            shown(NSButton.self).first { $0.title == title }?.performClick(nil)
         }
+        for _ in 1...2 {
+            model.promptRename(a)
+            #expect(field()?.stringValue == "a.txt")
+            try await press("Cancel")
+            try await waitFor("the end of the question") { window.attachedSheet == nil }
+        }
+        model.promptRename(a)
+        field()?.stringValue = "b.md"
+        try await press("Rename")
+        try await press("Keep .txt")
+        try await waitFor("the rename") { fm.fileExists(atPath: root.path + "/b.txt") }
     }
 
     /// Undo and redo of a rename run off the main thread, yet the redo must still be filed as the redo; the folder's

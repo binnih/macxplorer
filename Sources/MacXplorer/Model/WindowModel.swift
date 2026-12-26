@@ -27,12 +27,6 @@ final class WindowModel {
     var activeTabID: UUID
 
     // Dialog state
-    var nameField = ""
-    var newFolderPrompt = false
-    var newFilePrompt = false
-    @ObservationIgnored var newFileTemplate: URL?
-    var renamePrompt = false
-    @ObservationIgnored var renameURL: URL?
     var extensionChange: ExtensionChange?
     var deletePrompt = false
     var deleteURLs: [URL] = []
@@ -139,23 +133,36 @@ final class WindowModel {
 
     func promptNewFolder() {
         guard activeTab.location.folderURL != nil else { return }
-        nameField = "Untitled Folder"
-        newFolderPrompt = true
+        askName("New Folder", name: "Untitled Folder", button: "Create") { $0.createFolder(named: $1) }
     }
 
     func promptNewFile(template: URL? = nil) {
         guard activeTab.location.folderURL != nil else { return }
-        newFileTemplate = template
-        nameField = template?.lastPathComponent ?? "Untitled Document"
-        newFilePrompt = true
+        askName("New Document", name: template?.lastPathComponent ?? "Untitled Document", button: "Create") { $0.createFile(named: $1, template: template) }
     }
 
     func promptRename(_ url: URL? = nil) {
         let tab = activeTab
         guard let url = url ?? (tab.selection.count == 1 ? tab.selection.first : nil) else { return }
-        renameURL = url
-        nameField = url.lastPathComponent
-        renamePrompt = true
+        askName("Rename", about: "Rename “\(url.lastPathComponent)”", name: url.lastPathComponent, button: "Rename") { $0.rename(url, to: $1) }
+    }
+
+    /// Not a SwiftUI alert: its name field is empty if it opens with the same text as last time.
+    private func askName(_ title: String, about: String = "", name: String, button: String, then act: @escaping @MainActor (TabModel, String) -> Void) {
+        guard let nsWindow, nsWindow.attachedSheet == nil else { return }
+        let a = NSAlert(), field = NSTextField(string: name)
+        a.messageText = title
+        a.informativeText = about
+        a.addButton(withTitle: button)
+        a.addButton(withTitle: "Cancel")
+        field.frame.size.width = 230
+        field.usesSingleLineMode = true
+        field.setAccessibilityLabel("Name")
+        a.accessoryView = field
+        a.window.initialFirstResponder = field
+        a.beginSheetModal(for: nsWindow) { [weak self] answer in
+            if let self, answer == .alertFirstButtonReturn { act(self.activeTab, field.stringValue) }
+        }
     }
 
     func confirmDeletePermanently(_ urls: [URL]? = nil, noTrash: Bool = false) {
