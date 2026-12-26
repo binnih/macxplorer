@@ -1212,9 +1212,13 @@ import Testing
         let after = state()
         #expect(after["B/x/both.txt"] == "new" && after["B/x/sub/new.txt"] == "new" && after["B/x/sub/old.txt"] == "old")
         #expect((after["A/x"] == nil) == move)
-        for _ in 0..<2 {
-            um.undo()
+        // The first undo is by the button that pops up.
+        try await waitFor("the Undo button") { model.toast?.canUndo == true }
+        #expect(model.toast?.message == (move ? "Moved" : "Copied") + " “x” to “B”")
+        for i in 0..<2 {
+            if i == 0 { model.undo() } else { um.undo() }
             try await waitFor("the undo") { state() == before }
+            #expect(model.toast == nil)
             var st = stat()
             #expect(stat(a.path, &st) == 0 && st.st_mode & 0o777 == 0o700)
             um.redo()

@@ -600,11 +600,13 @@ final class TabModel: Identifiable {
     /// Undo of creating `urls`: moves each to the Trash only if it is still the item that was created, so a
     /// different file that has taken its path since is left alone. The identities are read off the main thread:
     /// on a network share each lookup waits on the server.
-    /// `replaced` (place, where it is in the Trash) then goes back to its place.
-    private func registerTrashUndo(_ name: String, _ urls: [URL], replaced: [(URL, URL)] = []) {
+    /// `replaced` (place, where it is in the Trash) then goes back to its place. `toast` is shown with an Undo button once
+    /// there is a step for it to undo.
+    private func registerTrashUndo(_ name: String, _ urls: [URL], replaced: [(URL, URL)] = [], toast: String? = nil) {
         Task { [weak self] in
             let ids = await Task.detached { urls.map(FileIdentity.init) }.value
             self?.registerUndo(name) { tab in tab.trash(FileIdentity.unchanged(urls, ids), restoring: replaced, toast: false, name: name) }
+            if let toast { self?.window?.showToast(toast, undo: true) }
         }
     }
 
@@ -694,8 +696,9 @@ final class TabModel: Identifiable {
             if op.move && registersUndo {
                 let step = MoveStep(op)
                 registerMoveUndo { step }
+                window?.showToast(op.title, undo: true)
             } else if registersUndo {
-                registerTrashUndo("Copy", pairs.map(\.1), replaced: op.result.replaced)
+                registerTrashUndo("Copy", pairs.map(\.1), replaced: op.result.replaced, toast: op.title)
             }
             if op.destination.path == location.folderURL?.path { pendingSelection = Set(pairs.map { $0.1.path }) }
             window?.reloadAllTabs()
