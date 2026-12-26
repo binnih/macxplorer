@@ -602,23 +602,28 @@ struct ToastView: View {
 
 struct DialogsModifier: ViewModifier {
     @Bindable var model: WindowModel
+    /// Gives each question a new name field: SwiftUI shows a used one empty if it has the same text as last time.
+    @State private var closed = 0
 
     func body(content: Content) -> some View {
         content
+            .onChange(of: model.newFolderPrompt || model.newFilePrompt || model.renamePrompt) { _, open in
+                if !open { closed += 1 }
+            }
             .alert("New Folder", isPresented: $model.newFolderPrompt) {
-                TextField("Folder name", text: $model.nameField)
+                TextField("Folder name", text: $model.nameField).id(closed)
                 Button("Create") { model.activeTab.createFolder(named: model.nameField) }
                     .keyboardShortcut(.defaultAction)
                 Button("Cancel", role: .cancel) {}
             }
             .alert("New Document", isPresented: $model.newFilePrompt) {
-                TextField("File name", text: $model.nameField)
+                TextField("File name", text: $model.nameField).id(closed)
                 Button("Create") { model.activeTab.createFile(named: model.nameField, template: model.newFileTemplate) }
                     .keyboardShortcut(.defaultAction)
                 Button("Cancel", role: .cancel) {}
             }
             .alert("Rename", isPresented: $model.renamePrompt) {
-                TextField("Name", text: $model.nameField)
+                TextField("Name", text: $model.nameField).id(closed)
                 Button("Rename") { if let u = model.renameURL { model.activeTab.rename(u, to: model.nameField) } }
                     .keyboardShortcut(.defaultAction)
                 Button("Cancel", role: .cancel) {}
