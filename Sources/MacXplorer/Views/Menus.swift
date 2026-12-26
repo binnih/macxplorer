@@ -11,7 +11,7 @@ struct ItemMenu: View {
         let urls = items.map(\.url)
         let single = items.count == 1 ? items.first : nil
         let allDirs = items.allSatisfy(\.isDirectory)
-        let inTrash = urls.allSatisfy { $0.deletingLastPathComponent().path == Location.trashURL.path }
+        let inTrash = urls.allSatisfy(Location.inTrash)
 
         Button("Open") { tab.open(items) }
         if allDirs {
@@ -49,7 +49,9 @@ struct ItemMenu: View {
         if lib.showMakeLink && tab.location.folderURL != nil {
             Button(items.count == 1 ? "Make Link" : "Make Links") { tab.makeLinks(urls) }
         }
-        if !inTrash {
+        if inTrash {
+            Button("Restore") { tab.restore(urls) }
+        } else {
             Button("Move to Trash") { tab.trash(urls) }
         }
         if lib.showDeletePermanently || inTrash {
