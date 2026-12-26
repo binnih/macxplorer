@@ -334,10 +334,12 @@ enum Shell {
 
     /// Runs the program for 500 of `items` at a time, each time with `args` before them and `after` behind them, until one
     /// run fails. macOS refuses a longer list: over 4,096 arguments crash the app, and over 1 MB doesn't start.
-    static func run(_ path: String, _ args: [String], each items: [String], _ after: [String] = [], cwd: URL? = nil) -> Result {
+    static func run(_ path: String, _ args: [String], each items: [String], _ after: [String] = [], cwd: URL? = nil,
+                    control: OperationControl? = nil, onRead: ((Int64) -> Void)? = nil, isProgress: ((String) -> Bool)? = nil) -> Result {
         var output = ""
         for i in stride(from: 0, to: items.count, by: 500) {
-            let r = run(path, args + items[i..<min(i + 500, items.count)] + after, cwd: cwd)
+            let r = run(path, args + items[i..<min(i + 500, items.count)] + after, cwd: cwd,
+                        control: control, onRead: onRead, isProgress: isProgress)
             output += r.output
             if r.status != 0 { return Result(status: r.status, output: output) }
         }
@@ -345,7 +347,11 @@ enum Shell {
     }
 
     /// With `stdout`, the program's output is written to that new file and only its errors are returned.
-    static func run(_ path: String, _ args: [String], cwd: URL? = nil, stdout file: URL? = nil) -> Result {
+    /// With `control`, Pause and Stop work on the program; a stopped one gives a failed result. `onRead` is then told how far
+    /// it is in the file it's reading, and `isProgress` gets each line it prints and says whether to leave it out of the output.
+    static func run(_ path: String, _ args: [String], cwd: URL? = nil, stdout file: URL? = nil,
+                    control: OperationControl? = nil, onRead: ((Int64) -> Void)? = nil, isProgress: ((String) -> Bool)? = nil) -> Result {
+        guard control?.checkpoint() ?? true else { return Result(status: -1, output: "") }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
@@ -363,9 +369,54 @@ enum Shell {
         p.standardOutput = out ?? pipe
         p.standardError = pipe
         do { try p.run() } catch { return Result(status: -1, output: error.localizedDescription) }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let data = control.map { follow(p, pipe.fileHandleForReading.fileDescriptor, $0, onRead, isProgress) }
+            ?? pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         return Result(status: p.terminationStatus, output: String(decoding: data, as: UTF8.self))
+    }
+
+    /// Reads what `p` prints until it ends, looking at `control` ten times a second.
+    private static func follow(_ p: Process, _ fd: Int32, _ control: OperationControl,
+                               _ onRead: ((Int64) -> Void)?, _ isProgress: ((String) -> Bool)?) -> Data {
+        var output = Data(), line = Data(), looked = Date.distantPast
+        var buffer = [UInt8](repeating: 0, count: 1 << 16)
+        while true {
+            var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            if poll(&ready, 1, 100) > 0 {
+                let n = read(fd, &buffer, buffer.count)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { return output + line }
+                guard let isProgress else { output.append(contentsOf: buffer[..<n]); continue }
+                line.append(contentsOf: buffer[..<n])
+                let parts = line.split(separator: 10, omittingEmptySubsequences: false)
+                for l in parts.dropLast() where !isProgress(String(decoding: l, as: UTF8.self)) { output += l + [10] }
+                line = Data(parts.last ?? Data())
+            }
+            guard Date().timeIntervalSince(looked) > 0.1 else { continue }
+            looked = Date()
+            if control.isPaused {
+                p.suspend()
+                _ = control.checkpoint()
+                p.resume()
+            }
+            if control.isCancelled { p.terminate() }
+            else if let onRead, let at = readOffset(p.processIdentifier) { onRead(at) }
+        }
+    }
+
+    /// How far the program is in the file it has open for reading only, or nil if there is none now. Its progress inside one
+    /// big file, which ditto, tar, zip and gzip don't print.
+    private static func readOffset(_ pid: pid_t) -> Int64? {
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: 64)
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        let used = Int(proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fds.count * stride)))
+        return fds.prefix(max(used, 0) / stride).compactMap { fd -> Int64? in
+            var info = vnode_fdinfo()
+            guard fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE),
+                  proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEINFO, &info, Int32(MemoryLayout<vnode_fdinfo>.size)) > 0,
+                  info.pfi.fi_openflags & UInt32(FWRITE) == 0, info.pvi.vi_stat.vst_mode & S_IFMT == S_IFREG else { return nil }
+            return Int64(info.pfi.fi_offset)
+        }.max()
     }
 }
 

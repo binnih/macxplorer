@@ -460,7 +460,7 @@ import Testing
         op.control.pause()   // holds the worker, so the copy can't end during the check
         op.start()
         let ours = "pid \(ProcessInfo.processInfo.processIdentifier)("
-        #expect(Shell.run("/usr/bin/pmset", ["-g", "assertions"]).output.split(separator: "\n").contains { $0.contains(ours) && $0.contains("Copying files") })
+        #expect(Shell.run("/usr/bin/pmset", ["-g", "assertions"]).output.split(separator: "\n").contains { $0.contains(ours) && $0.contains("Working on files") })
         op.pause()
         #expect(op.activity == nil)
         op.resume()
@@ -564,6 +564,92 @@ import Testing
         try await waitFor("the archive") { fm.fileExists(atPath: zip.path) }
         let packed = Shell.run("/usr/bin/unzip", ["-Z1", zip.path]).output.split(separator: "\n").map(String.init)
         #expect(Set(packed.filter { !$0.hasPrefix("__MACOSX") }) == Set(names))
+    }
+
+    /// Pauses `op` once `ready`, checks that it holds still, and stops it. Tight waits: the work itself is quick.
+    @MainActor private func pauseAndStop(_ op: FileOperation, whilePaused: () throws -> Void = {}, _ ready: () -> Bool) async throws {
+        let end = Date() + 10
+        while !ready() && Date() < end { usleep(500) }
+        op.pause()
+        try await Task.sleep(for: .milliseconds(400))
+        let held = op.counter.snapshot
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(op.counter.snapshot.bytes == held.bytes && op.counter.snapshot.files == held.files && op.isPaused)
+        try whilePaused()
+        op.cancel()
+        try await waitFor("the stop") { !op.isActive }
+        #expect(op.phase == .cancelled && op.errors.isEmpty, "\(op.detail) \(op.errors)")
+    }
+
+    /// Compress says how far it is, also inside one big file, and Stop leaves no archive: with ditto, with ditto on
+    /// clones, and with zip.
+    @MainActor @Test(arguments: ["one", "several", "otherDrive"]) func stoppedCompressLeavesNothing(_ how: String) async throws {
+        defer { try? fm.removeItem(at: root) }
+        let dir = how == "otherDrive" ? try await Task.detached { try attachDrive(format: "HFS+", size: "300m") }.value : dest
+        defer { if how == "otherDrive" { detach(dir) } }
+        let big = dir.appendingPathComponent("big"), small = dir.appendingPathComponent("a")
+        #expect(Shell.run("/usr/bin/head", ["-c", "120000000", "/dev/urandom"], stdout: big).status == 0)
+        try Data("a".utf8).write(to: small)
+        let tab = TabModel(location: .folder(dir), window: nil)
+        tab.compress(how == "one" ? [big] : [small, big])
+        let op = try #require(Operations.shared.transfers.last)
+        try await pauseAndStop(op) { op.counter.snapshot.bytes > 1_000_000 }
+        #expect(op.totalBytes == (how == "one" ? 120_000_000 : 120_000_001) && op.doneBytes < op.totalBytes)
+        // The hidden one is macOS's own, for temporary folders on another drive.
+        #expect(try fm.contentsOfDirectory(atPath: dir.path).filter { !$0.hasPrefix(".") }.sorted() == ["a", "big"])
+        #expect((try? fm.contentsOfDirectory(atPath: dir.path + "/.TemporaryItems/folders.\(getuid())/TemporaryItems"))?.isEmpty ?? true)
+    }
+
+    /// Until Extract is done, what's there is called "name.partial". Stop removes it, also what is locked.
+    @MainActor @Test(arguments: ["zip", "tgz", "txt.gz"]) func stoppedExtractLeavesNothing(_ kind: String) async throws {
+        defer { try? fm.removeItem(at: root) }
+        let archive = dest.appendingPathComponent("x.\(kind)"), many = src.appendingPathComponent("many")
+        if kind == "txt.gz" {
+            #expect(Shell.run("/bin/sh", ["-c", "head -c 80000000 /dev/urandom | base64 | gzip -1 > \"$0\"", archive.path]).status == 0)
+        } else {
+            try fm.createDirectory(at: many, withIntermediateDirectories: false)
+            for i in 0..<4000 { try Data("\(i)".utf8).write(to: many.appendingPathComponent("f\(i)")) }
+            let made = kind == "zip" ? Shell.run("/usr/bin/ditto", ["-c", "-k", many.path, archive.path])
+                : Shell.run("/usr/bin/tar", ["-czf", archive.path, "-C", many.path, "."])
+            #expect(made.status == 0)
+        }
+        let part = dest.appendingPathComponent(kind == "txt.gz" ? "x.txt.partial" : "x.partial")
+        let tab = TabModel(location: .folder(dest), window: nil)
+        tab.extract(archive)
+        let op = try #require(Operations.shared.transfers.last)
+        func inside() -> [String] { (try? fm.contentsOfDirectory(atPath: part.path)) ?? [] }
+        try await pauseAndStop(op, whilePaused: {
+            let there = try fm.contentsOfDirectory(atPath: dest.path)
+            #expect(Set(there) == [part.lastPathComponent, archive.lastPathComponent])
+            if let one = inside().first { #expect(chflags(part.path + "/" + one, UInt32(UF_IMMUTABLE)) == 0) }
+        }) { kind == "txt.gz" ? fm.fileExists(atPath: part.path) : !inside().isEmpty }
+        #expect(try fm.contentsOfDirectory(atPath: dest.path) == [archive.lastPathComponent])
+    }
+
+    /// Stopping a delete keeps the rest, and the panel says exactly how many files are gone.
+    @MainActor @Test func stoppedDeleteSaysWhatIsGone() async throws {
+        defer { try? fm.removeItem(at: root) }
+        for d in ["d1", "d2/inner"] {
+            let u = dest.appendingPathComponent(d)
+            try fm.createDirectory(at: u, withIntermediateDirectories: true)
+            for i in 0..<3000 { try Data().write(to: u.appendingPathComponent("f\(i)")) }
+        }
+        let tab = TabModel(location: .folder(dest), window: nil)
+        tab.deletePermanently([dest.appendingPathComponent("d1"), dest.appendingPathComponent("d2")])
+        let op = try #require(Operations.shared.transfers.last)
+        try await pauseAndStop(op) { op.counter.snapshot.files > 50 }
+        let left = try fm.subpathsOfDirectory(atPath: dest.path).filter { $0.contains("/f") }.count
+        #expect(left > 0 && op.totalFiles == 6000 && op.doneFiles == 6000 - left)
+        #expect(op.detail == "\(6000 - left) of 6000 files were already deleted and can’t be brought back. The rest was kept.")
+
+        // What can't be deleted isn't counted.
+        let locked = src.appendingPathComponent("sub/a.txt")
+        #expect(chflags(locked.path, UInt32(UF_IMMUTABLE)) == 0)
+        defer { chflags(locked.path, 0) }
+        tab.deletePermanently([locked, src.appendingPathComponent("link")])
+        let next = try #require(Operations.shared.transfers.last)
+        try await waitFor("the end") { !next.isActive }
+        #expect(next.phase == .finished && next.errors.count == 1 && next.doneFiles == 1 && fm.fileExists(atPath: locked.path))
     }
 
     /// List view shows the selected item in full: when the list just opened, and in rows it hasn't drawn yet.
