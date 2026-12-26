@@ -39,7 +39,7 @@ struct BrowserWindowView: View {
 
     private var pathBarWidth: CGFloat {
         let trailing: CGFloat = 268 + (Operations.shared.transfers.isEmpty && Operations.shared.running == 0 ? 0 : 36)
-        return max(200, model.detailWidth - 76 - trailing)
+        return max(164, model.detailWidth - 112 - trailing)
     }
 
     @ToolbarContentBuilder
@@ -51,6 +51,10 @@ struct BrowserWindowView: View {
             Button { tab.goForward() } label: { Image(systemName: "chevron.right") }
                 .disabled(!tab.canGoForward)
                 .help("Forward")
+            Button { tab.reload() } label: { Image(systemName: "arrow.clockwise") }
+                .disabled(tab.location == .otherLocations)
+                .help("Reload (⌘R)")
+                .accessibilityLabel("Reload")
         }
 
         ToolbarItem(placement: .navigation) {
