@@ -1062,6 +1062,167 @@ import Testing
         #expect(!model.deletePrompt && model.errorMessage != nil && fm.fileExists(atPath: src.path))
     }
 
+    // MARK: Name clashes. On a disk image, whose Trash goes with it.
+
+    /// Answers every clash with `answer` and notes what was asked.
+    private final class Answers: @unchecked Sendable {
+        var asked: [Clash] = []
+        let answer: (Clash) -> ClashAnswer, forAll: Bool
+        init(forAll: Bool = false, _ answer: @escaping (Clash) -> ClashAnswer) { self.answer = answer; self.forAll = forAll }
+        var resolve: ClashResolver { { self.asked.append($0); return (self.answer($0), self.forAll) } }
+    }
+
+    private func write(_ text: String, _ u: URL) throws {
+        try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: u)
+    }
+    private func text(_ u: URL) -> String? { try? String(contentsOf: u, encoding: .utf8) }
+    private func names(_ u: URL) throws -> [String] { try fm.contentsOfDirectory(atPath: u.path).filter { !$0.hasPrefix(".T") && $0 != ".fseventsd" }.sorted() }
+
+    /// Replace: the old file goes to the drive's Trash, or is deleted where there is none, which the question says.
+    @Test(arguments: ["APFS", "ExFAT"], [true, false]) func replaceClearsTheOldFileAway(_ format: String, _ trash: Bool) throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive(format: format)
+        defer { detach(mount) }
+        let f = mount.appendingPathComponent("a.txt"), g = mount.appendingPathComponent("sub/a.txt")
+        try write("old", f)
+        try write("old too", g)
+        let answers = Answers { _ in .replace }, fm2 = trash ? fm : NoTrash()
+        // One from another drive (copied), one from this one (renamed).
+        for (src, dest, move) in [(src.appendingPathComponent("sub/a.txt"), mount, false), (f, g.deletingLastPathComponent(), true)] {
+            let r = TransferEngine.run(sources: [src], dest: dest, move: move, resolve: answers.resolve, fm: fm2,
+                                       control: OperationControl(), counter: ProgressCounter())
+            #expect(r.errors.isEmpty && r.pairs.count == 1 && r.replaced.count == (trash ? 1 : 0))
+            if trash { #expect(text(r.replaced[0].1) == (move ? "old too" : "old")) }
+        }
+        #expect(try text(g) == "hello" && names(mount) == ["sub"] && names(g.deletingLastPathComponent()) == ["a.txt"])
+        #expect(answers.asked.count == 2 && answers.asked.allSatisfy { $0.deletes == !trash && $0.explanation.contains("for good") == !trash })
+    }
+
+    /// Until the new file is complete, the old one stays as it was.
+    @Test func stoppedReplaceKeepsTheOldFile() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive(size: "300m")
+        defer { detach(mount) }
+        let big = src.appendingPathComponent("big.bin"), old = mount.appendingPathComponent("big.bin")
+        try Data(count: 200_000_000).write(to: big)
+        try write("old", old)
+        let control = OperationControl(), counter = ProgressCounter(), resolve = Answers { _ in .replace }.resolve
+        let copy = Task.detached {
+            TransferEngine.run(sources: [big], dest: mount, move: false, resolve: resolve, fm: NoTrash(), control: control, counter: counter)
+        }
+        while counter.snapshot.bytes == 0 { usleep(100) }
+        control.pause()
+        #expect(text(old) == "old")
+        control.cancel()
+        let r = await copy.value
+        #expect(r.stopped && r.pairs.isEmpty)
+        #expect(try text(old) == "old" && names(mount) == ["big.bin"])
+    }
+
+    /// Merge moves what is new and asks only about files in both; a skipped one stays where it was, with its folders.
+    @Test(arguments: [true, false]) func mergeMovesIntoTheExistingFolder(_ otherDrive: Bool) throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        let from = (otherDrive ? root : mount.appendingPathComponent("from")).appendingPathComponent("x"), to = mount.appendingPathComponent("x")
+        for (name, body) in [("both.txt", "new"), ("skip/both.txt", "new"), ("deep/er/new.txt", "new"), ("only/new.txt", "new"), (".DS_Store", "f")] {
+            try write(body, from.appendingPathComponent(name))
+        }
+        for name in ["both.txt", "skip/both.txt", "deep/er/old.txt", ".DS_Store"] { try write("old", to.appendingPathComponent(name)) }
+        let answers = Answers { $0.canMerge ? .merge : $0.existing.path.contains("skip/") ? .skip : .replace }
+        let r = TransferEngine.run(sources: [from], dest: mount, move: true, resolve: answers.resolve, control: OperationControl(), counter: ProgressCounter())
+        #expect(r.errors.isEmpty && r.skipped == 1 && r.replaced.count == 1)
+        #expect(answers.asked.map(\.existing.lastPathComponent) == ["x", "both.txt", "both.txt"])
+        let texts = ["both.txt", "skip/both.txt", "deep/er/old.txt", "deep/er/new.txt", "only/new.txt", ".DS_Store"].map { text(to.appendingPathComponent($0)) }
+        #expect(texts == ["new", "old", "old", "new", "new", "old"])
+        #expect(try fm.subpathsOfDirectory(atPath: from.path).sorted() == [".DS_Store", "skip", "skip/both.txt"])
+        #expect(r.removedFolders.map(\.0.lastPathComponent) == ["er", "deep"])
+    }
+
+    /// Replacing or merging into a folder that holds the item itself would lose it, whatever the answer. A file is never
+    /// asked to replace itself.
+    @Test func neverReplacesWhatIsBeingMoved() throws {
+        defer { try? fm.removeItem(at: root) }
+        let inner = dest.appendingPathComponent("same/same")
+        try write("x", inner.appendingPathComponent("x.txt"))
+        let answers = Answers { _ in .replace }
+        let r = TransferEngine.run(sources: [inner], dest: dest, move: true, resolve: answers.resolve, control: OperationControl(), counter: ProgressCounter())
+        #expect(r.errors.isEmpty && answers.asked.map(\.choices.count) == [3])
+        #expect(text(dest.appendingPathComponent("same (2)/x.txt")) == "x")
+        let copy = TransferEngine.run(sources: [src], dest: root, move: false, resolve: answers.resolve, control: OperationControl(), counter: ProgressCounter())
+        #expect(copy.pairs.first?.1.lastPathComponent == "src (copy)" && answers.asked.count == 1)
+    }
+
+    /// "For all" asks once. Two sources with one name never replace each other, also when only the case differs.
+    @Test func oneAnswerForAll() throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        for n in ["a.txt", "b.txt"] { try write("old", mount.appendingPathComponent(n)) }
+        let sources = ["1/a.txt", "2/A.txt", "2/b.txt"].map { root.appendingPathComponent($0) }
+        for s in sources { try write(s.path, s) }
+        let answers = Answers(forAll: true) { _ in .replace }
+        let r = TransferEngine.run(sources: sources, dest: mount, move: false, resolve: answers.resolve, control: OperationControl(), counter: ProgressCounter())
+        #expect(r.errors.isEmpty && answers.asked.count == 1 && r.replaced.count == 2)
+        #expect(Set(try names(mount).compactMap { text(mount.appendingPathComponent($0)) }) == Set(sources.map(\.path)))
+    }
+
+    /// A second folder of the same name doesn't replace the one the first was just merged into.
+    @Test func mergedFolderIsNotReplaced() throws {
+        defer { try? fm.removeItem(at: root) }
+        let one = root.appendingPathComponent("1/x"), two = root.appendingPathComponent("2/x")
+        try write("1", one.appendingPathComponent("a.txt"))
+        try write("2", two.appendingPathComponent("a.txt"))
+        try write("old", dest.appendingPathComponent("x/old.txt"))
+        let answers = Answers { $0.source == one ? .merge : .replace }
+        let r = TransferEngine.run(sources: [one, two], dest: dest, move: true, resolve: answers.resolve, control: OperationControl(), counter: ProgressCounter())
+        #expect(r.errors.isEmpty && r.replaced.isEmpty)
+        #expect(["x/a.txt", "x/old.txt", "x (2)/a.txt"].map { text(dest.appendingPathComponent($0)) } == ["1", "old", "2"])
+    }
+
+    /// Undo of a merge with a replaced file puts everything back, and redo does it all again; for a copy and a move.
+    @MainActor @Test(arguments: [false, true]) func undoOfMergeBringsBackTheOldFile(_ move: Bool) async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = root.appendingPathComponent("drive")
+        try await Task.detached { _ = try attachDrive() }.value
+        defer { detach(mount) }
+        let a = mount.appendingPathComponent("A/x"), b = mount.appendingPathComponent("B/x")
+        for (f, body) in [("A/x/both.txt", "new"), ("A/x/sub/new.txt", "new"), ("B/x/both.txt", "old"), ("B/x/sub/old.txt", "old")] {
+            try write(body, mount.appendingPathComponent(f))
+        }
+        chmod(a.path, 0o700)
+        func state() -> [String: String] {
+            var out: [String: String] = [:]
+            for d in ["A", "B"] {
+                for p in (try? fm.subpathsOfDirectory(atPath: mount.path + "/" + d)) ?? [] { out[d + "/" + p] = text(mount.appendingPathComponent(d + "/" + p)) ?? "" }
+            }
+            return out
+        }
+        let before = state()
+
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(b))
+        model.attach(window)
+        defer { model.teardown() }
+        let um = try #require(window.undoManager)
+        model.activeTab.transfer([a], to: b.deletingLastPathComponent(), move: move, resolve: Answers { $0.canMerge ? .merge : .replace }.resolve)
+        try await waitFor("the merge") { um.canUndo }
+        let after = state()
+        #expect(after["B/x/both.txt"] == "new" && after["B/x/sub/new.txt"] == "new" && after["B/x/sub/old.txt"] == "old")
+        #expect((after["A/x"] == nil) == move)
+        for _ in 0..<2 {
+            um.undo()
+            try await waitFor("the undo") { state() == before }
+            var st = stat()
+            #expect(stat(a.path, &st) == 0 && st.st_mode & 0o777 == 0o700)
+            um.redo()
+            try await waitFor("the redo") { state() == after }
+        }
+        #expect(model.errorMessage == nil)
+    }
+
     @Test func ancestorNeedsWholeFolderName() {
         #expect(FileNaming.isAncestor("/a/b", of: "/a/b/c"))
         #expect(!FileNaming.isAncestor("/a/b", of: "/a/bc"))

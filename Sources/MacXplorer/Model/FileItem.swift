@@ -288,7 +288,7 @@ enum FileNaming {
 
 /// Which file is at a path, as far as Undo needs to know: creation time, and disk and file number.
 /// Read without following a link.
-struct FileIdentity: Sendable {
+struct FileIdentity: Hashable, Sendable {
     let device: Int64, file: UInt64, createdSec: Int, createdNsec: Int
 
     init?(_ url: URL) {

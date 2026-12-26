@@ -600,10 +600,11 @@ final class TabModel: Identifiable {
     /// Undo of creating `urls`: moves each to the Trash only if it is still the item that was created, so a
     /// different file that has taken its path since is left alone. The identities are read off the main thread:
     /// on a network share each lookup waits on the server.
-    private func registerTrashUndo(_ name: String, _ urls: [URL]) {
+    /// `replaced` (place, where it is in the Trash) then goes back to its place.
+    private func registerTrashUndo(_ name: String, _ urls: [URL], replaced: [(URL, URL)] = []) {
         Task { [weak self] in
             let ids = await Task.detached { urls.map(FileIdentity.init) }.value
-            self?.registerUndo(name) { tab in tab.trash(FileIdentity.unchanged(urls, ids), toast: false, name: name) }
+            self?.registerUndo(name) { tab in tab.trash(FileIdentity.unchanged(urls, ids), restoring: replaced, toast: false, name: name) }
         }
     }
 
@@ -611,26 +612,15 @@ final class TabModel: Identifiable {
     /// but the opposite step is registered at once, inside the undo or redo call, so the undo manager files it as
     /// the redo (or the next undo) instead of a new step; it replays only what really moved. `pairs` is read once
     /// `after` (the step being undone) has finished, so an undo pressed while that step still runs waits for it.
+    /// The opposite step goes backwards, since one item can have made room for the next.
     func performMoves(_ pairs: @escaping @MainActor () -> [(URL, URL)], after: Task<Void, Never>? = nil, name: String) {
         let moved = MovedPairs()
-        registerUndo(name, target: moved) { $0.performMoves({ moved.pairs.map { ($0.1, $0.0) } }, after: moved.task, name: name) }
+        registerUndo(name, target: moved) { $0.performMoves({ flipped(moved.pairs) }, after: moved.task, name: name) }
         Operations.shared.running += 1
         moved.task = Task {
             await after?.value
             let list = pairs()
-            let (done, errors) = await Task.detached { () -> ([(URL, URL)], [String]) in
-                var done: [(URL, URL)] = [], errors: [String] = []
-                for (from, to) in list {
-                    do {
-                        try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try FileManager.default.moveItem(at: from, to: to)
-                        done.append((from, to))
-                    } catch {
-                        errors.append("\(from.lastPathComponent): \(error.localizedDescription)")
-                    }
-                }
-                return (done, errors)
-            }.value
+            let (done, errors) = await Task.detached { Self.moveAll(list) }.value
             Operations.shared.running -= 1
             moved.pairs = done
             if done.isEmpty { window?.undoManager?.removeAllActions(withTarget: moved) }   // nothing to take back
@@ -642,6 +632,21 @@ final class TabModel: Identifiable {
             if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
             window?.reloadAllTabs()
         }
+    }
+
+    /// One after the other. Never replaces anything.
+    private nonisolated static func moveAll(_ list: [(URL, URL)]) -> (done: [(URL, URL)], errors: [String]) {
+        var done: [(URL, URL)] = [], errors: [String] = []
+        for (from, to) in list {
+            do {
+                try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: from, to: to)
+                done.append((from, to))
+            } catch {
+                errors.append("\(from.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        return (done, errors)
     }
 
     // MARK: Clipboard
@@ -664,9 +669,10 @@ final class TabModel: Identifiable {
 
     /// `moved` is set for the undo and redo of a move: they register their own inverse right away, so this
     /// registers no undo step and hands them what was actually moved (names included) instead.
-    /// `names` gives the items their names from before.
-    func transfer(_ urls: [URL], to dest: URL, move: Bool, names: [URL: String] = [:], moved: (@MainActor ([(URL, URL)]) -> Void)? = nil) {
-        let op = FileOperation(sources: urls, destination: dest, move: move, names: names)
+    /// `names` gives the items their names from before. `resolve` decides about names that are taken; undo and redo don't ask.
+    func transfer(_ urls: [URL], to dest: URL, move: Bool, names: [URL: String] = [:], resolve: @escaping ClashResolver = Clash.ask,
+                  moved: (@MainActor ([(URL, URL)]) -> Void)? = nil) {
+        let op = FileOperation(sources: urls, destination: dest, move: move, names: names, resolve: moved == nil ? resolve : nil)
         op.onFinish = { [weak self] op in
             // Not left to the tab: it may have been closed while the move ran, and bookmarks, stars and a pending
             // Cut must follow the items anyway.
@@ -676,49 +682,66 @@ final class TabModel: Identifiable {
             }
             moved?(op.completed)
             // Stopping on purpose isn't an error; the panel already says what happened.
-            self?.finishTransfer(op.completed, move: move, errors: op.phase == .cancelled ? [] : op.errors, dest: dest,
-                                 registersUndo: moved == nil)
+            self?.finishTransfer(op, errors: op.phase == .cancelled ? [] : op.errors, registersUndo: moved == nil)
         }
         op.start()
         window?.operationStarted(op)
     }
 
-    private func finishTransfer(_ pairs: [(URL, URL)], move: Bool, errors: [String], dest: URL, registersUndo: Bool) {
+    private func finishTransfer(_ op: FileOperation, errors: [String], registersUndo: Bool) {
+        let pairs = op.completed
         if !pairs.isEmpty {
-            if move && registersUndo {
-                registerMoveUndo { pairs }
+            if op.move && registersUndo {
+                let step = MoveStep(op)
+                registerMoveUndo { step }
             } else if registersUndo {
-                let created = pairs.map(\.1)
-                registerTrashUndo("Copy", created)
+                registerTrashUndo("Copy", pairs.map(\.1), replaced: op.result.replaced)
             }
-            if dest.path == location.folderURL?.path { pendingSelection = Set(pairs.map { $0.1.path }) }
+            if op.destination.path == location.folderURL?.path { pendingSelection = Set(pairs.map { $0.1.path }) }
             window?.reloadAllTabs()
         }
         if !errors.isEmpty { window?.showError(errors.joined(separator: "\n")) }
     }
 
-    /// Undo of a move (`moved()` gives its pairs, from → to), going back through the transfer engine: between
+    /// Undo of a move (`moved()` gives what it did), going back through the transfer engine: between
     /// drives it is a full copy, so it needs progress and Stop. The opposite step is registered at once, inside
     /// the undo or redo call, so the undo manager files it as the redo (or the next undo) instead of a new step.
     /// It replays what this step really moved: an item gets its old name back, or "name (2)" if that was taken
     /// meanwhile, and then the redo must move that one, not the new item now holding the old name. `after` is the step
     /// being undone: an Undo or Redo pressed while it still runs waits for it before reading what it moved.
-    private func registerMoveUndo(after: Task<Void, Never>? = nil, _ moved: @escaping @MainActor () -> [(URL, URL)]) {
+    private func registerMoveUndo(after: Task<Void, Never>? = nil, _ moved: @escaping @MainActor () -> MoveStep) {
         registerUndo("Move") { tab in
-            let done = MovedPairs()   // filled in as the moves below finish
+            let done = DoneMove()   // filled in as the moves below finish
             done.task = Task {
                 await after?.value
-                let moves = Dictionary(grouping: moved(), by: { $0.0.deletingLastPathComponent().path }).map { dir, group in
+                let step = moved()
+                let folders = Array(step.removedFolders.reversed()), before = flipped(step.last), last = flipped(step.first)
+                let (first, errors) = await Task.detached {
+                    for (u, mode) in folders {
+                        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true, attributes: [.posixPermissions: Int(mode)])
+                    }
+                    return Self.moveAll(before)
+                }.value
+                done.step.first = first
+                done.step.madeFolders = folders.map(\.0)
+                let moves = step.groups.map { group in
                     Task {
-                        let names = Dictionary(group.map { ($0.1, $0.0.lastPathComponent) }, uniquingKeysWith: { a, _ in a })
-                        return await withCheckedContinuation { finished in
-                            tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir, isDirectory: true), move: true, names: names) { finished.resume(returning: $0) }
+                        let names = Dictionary(group.pairs.map { ($0.1, $0.0.path(in: group.from)) }, uniquingKeysWith: { a, _ in a })
+                        let pairs = await withCheckedContinuation { finished in
+                            tab.transfer(group.pairs.map(\.1), to: group.from, move: true, names: names) { finished.resume(returning: $0) }
                         }
+                        return MoveStep.Group(from: group.to, to: group.from.resolvingSymlinksInPath(), pairs: pairs)
                     }
                 }
-                for m in moves { done.pairs += await m.value }
+                for m in moves { done.step.groups.append(await m.value) }
+                let made = Array(step.madeFolders.reversed())
+                let (removed, end) = await Task.detached { (TransferEngine.removeEmptied(made), Self.moveAll(last)) }.value
+                done.step.removedFolders = removed
+                done.step.last = end.done
+                if !(errors + end.errors).isEmpty { tab.window?.showError((errors + end.errors).joined(separator: "\n")) }
+                if !(folders.isEmpty && removed.isEmpty && first.isEmpty && end.done.isEmpty) { tab.window?.reloadAllTabs() }
             }
-            tab.registerMoveUndo(after: done.task) { done.pairs }
+            tab.registerMoveUndo(after: done.task) { done.step }
         }
     }
 
@@ -740,18 +763,19 @@ final class TabModel: Identifiable {
     func trashSelection() { trash(selectedItems.map(\.url)) }
 
     /// Returns the work, which runs in the background. `name` names its undo step: the undo of "New Folder" trashes
-    /// the folder, and its redo must still read "Redo New Folder". Tests pass their own `fm`.
+    /// the folder, and its redo must still read "Redo New Folder". `replaced` (place, where it is in the Trash) goes back to
+    /// its place after that, where it is free. Tests pass their own `fm`.
     @discardableResult
-    func trash(_ urls: [URL], toast: Bool = true, name: String = "Move to Trash", fm: FileManager = .default) -> Task<Void, Never>? {
-        guard !urls.isEmpty else { return nil }
-        if location.isTrash && urls.allSatisfy({ $0.deletingLastPathComponent().path == Location.trashURL.path }) {
+    func trash(_ urls: [URL], restoring replaced: [(URL, URL)] = [], toast: Bool = true, name: String = "Move to Trash", fm: FileManager = .default) -> Task<Void, Never>? {
+        guard !urls.isEmpty || !replaced.isEmpty else { return nil }
+        if location.isTrash && !urls.isEmpty && urls.allSatisfy({ $0.deletingLastPathComponent().path == Location.trashURL.path }) {
             window?.confirmDeletePermanently(urls)
             return nil
         }
         // Registered at once, like performMoves: undo of a copy trashes through here, and this must be its redo.
         let trashed = MovedPairs()
         registerUndo(name, target: trashed) {
-            $0.performMoves({ trashed.pairs.map { ($0.1, $0.0) } }, after: trashed.task, name: name)
+            $0.performMoves({ flipped(trashed.pairs) }, after: trashed.task, name: name)
         }
         let step = window?.undoSteps
         Operations.shared.running += 1
@@ -771,7 +795,8 @@ final class TabModel: Identifiable {
                         errors.append("\(u.lastPathComponent): \(error.localizedDescription)")
                     }
                 }
-                return (pairs, noTrash, errors)
+                let back = Self.moveAll(replaced.filter { !FileNaming.occupied($0.0.path) }.map { ($0.1, $0.0) })
+                return (pairs + back.done, noTrash, errors + back.errors)
             }.value
             Operations.shared.running -= 1
             trashed.pairs = pairs
@@ -1104,6 +1129,47 @@ final class TabModel: Identifiable {
         Library.shared.toggleBookmark(url)
         window?.showToast(Library.shared.isBookmarked(url) ? "“\(title)” added to bookmarks" : "“\(title)” removed from bookmarks", undo: false)
     }
+}
+
+/// The same moves the other way, last one first.
+private func flipped(_ pairs: [(URL, URL)]) -> [(URL, URL)] { pairs.reversed().map { ($0.1, $0.0) } }
+
+private extension URL {
+    /// "sub/a.txt" for a.txt in the folder sub of `root`.
+    func path(in root: URL) -> String {
+        FileNaming.isAncestor(root.path, of: path) ? String(path.dropFirst(root.path == "/" ? 1 : root.path.count + 1)) : lastPathComponent
+    }
+}
+
+/// What a move did, in this order, for its undo to do backwards.
+private struct MoveStep {
+    /// Items moved from (or from folders inside) `from` to the same place in `to`.
+    struct Group { let from: URL, to: URL; var pairs: [(URL, URL)] }
+    var madeFolders: [URL] = []                // outer ones first; to be removed again
+    var first: [(URL, URL)] = []               // what had to make room: replaced items, to the Trash
+    var groups: [Group] = []
+    var removedFolders: [(URL, mode_t)] = []   // inner ones first
+    var last: [(URL, URL)] = []                // replaced items, back from the Trash
+
+    init() {}
+
+    @MainActor init(_ op: FileOperation) {
+        first = op.result.replaced
+        removedFolders = op.result.removedFolders
+        let sources = Set(op.sources.map(\.path)), to = op.destination.resolvingSymlinksInPath()
+        // What was in a merged folder belongs to the folder that one was in.
+        groups = Dictionary(grouping: op.completed) { from, _ in
+            var u = from
+            while !sources.contains(u.path) && u.path != "/" { u = u.deletingLastPathComponent() }
+            return u.deletingLastPathComponent().path
+        }.map { Group(from: URL(fileURLWithPath: $0, isDirectory: true), to: to, pairs: $1) }
+    }
+}
+
+/// A move being undone or redone; `step` is complete once `task` is.
+@MainActor private final class DoneMove {
+    var step = MoveStep()
+    var task: Task<Void, Never>?
 }
 
 /// Pairs (from → to) that an undo or redo of a move has finished moving so far.
