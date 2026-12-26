@@ -117,9 +117,11 @@ import Testing
         defer { window.close() }
         func views(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(views) }
         func shown() -> [NSView] { window.attachedSheet?.contentView.map(views) ?? [] }
-        for _ in 1...2 {
+        for time in 1...2 {
             model.promptRename(fm.temporaryDirectory.appendingPathComponent("a.txt"))
-            try await waitFor("the name") { shown().contains { ($0 as? NSTextField)?.isEditable == true && ($0 as? NSTextField)?.stringValue == "a.txt" } }
+            func field() -> String? { shown().compactMap { $0 as? NSTextField }.first { $0.isEditable }?.stringValue }
+            for _ in 0..<250 where field() != "a.txt" { try await Task.sleep(for: .milliseconds(20)) }
+            #expect(field() == "a.txt", "time \(time): \(shown().map { "\(type(of: $0)) \(($0 as? NSControl)?.stringValue ?? "")" })")
             let cancel = shown().compactMap { $0 as? NSButton }.first { $0.title == "Cancel" }
             try #require(cancel).performClick(nil)
             try await waitFor("the end of the question") { window.attachedSheet == nil && !model.renamePrompt }
