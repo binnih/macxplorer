@@ -664,8 +664,9 @@ final class TabModel: Identifiable {
 
     /// `moved` is set for the undo and redo of a move: they register their own inverse right away, so this
     /// registers no undo step and hands them what was actually moved (names included) instead.
-    func transfer(_ urls: [URL], to dest: URL, move: Bool, moved: (@MainActor ([(URL, URL)]) -> Void)? = nil) {
-        let op = FileOperation(sources: urls, destination: dest, move: move)
+    /// `names` gives the items their names from before.
+    func transfer(_ urls: [URL], to dest: URL, move: Bool, names: [URL: String] = [:], moved: (@MainActor ([(URL, URL)]) -> Void)? = nil) {
+        let op = FileOperation(sources: urls, destination: dest, move: move, names: names)
         op.onFinish = { [weak self] op in
             // Not left to the tab: it may have been closed while the move ran, and bookmarks, stars and a pending
             // Cut must follow the items anyway.
@@ -699,8 +700,8 @@ final class TabModel: Identifiable {
     /// Undo of a move (`moved()` gives its pairs, from → to), going back through the transfer engine: between
     /// drives it is a full copy, so it needs progress and Stop. The opposite step is registered at once, inside
     /// the undo or redo call, so the undo manager files it as the redo (or the next undo) instead of a new step.
-    /// It replays what this step really moved: an item whose old name was taken meanwhile comes back as
-    /// "name (2)", and the redo must move that one, not the new item now holding the old name. `after` is the step
+    /// It replays what this step really moved: an item gets its old name back, or "name (2)" if that was taken
+    /// meanwhile, and then the redo must move that one, not the new item now holding the old name. `after` is the step
     /// being undone: an Undo or Redo pressed while it still runs waits for it before reading what it moved.
     private func registerMoveUndo(after: Task<Void, Never>? = nil, _ moved: @escaping @MainActor () -> [(URL, URL)]) {
         registerUndo("Move") { tab in
@@ -709,8 +710,9 @@ final class TabModel: Identifiable {
                 await after?.value
                 let moves = Dictionary(grouping: moved(), by: { $0.0.deletingLastPathComponent().path }).map { dir, group in
                     Task {
-                        await withCheckedContinuation { finished in
-                            tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir, isDirectory: true), move: true) { finished.resume(returning: $0) }
+                        let names = Dictionary(group.map { ($0.1, $0.0.lastPathComponent) }, uniquingKeysWith: { a, _ in a })
+                        return await withCheckedContinuation { finished in
+                            tab.transfer(group.map(\.1), to: URL(fileURLWithPath: dir, isDirectory: true), move: true, names: names) { finished.resume(returning: $0) }
                         }
                     }
                 }

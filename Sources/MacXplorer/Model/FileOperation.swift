@@ -71,7 +71,7 @@ struct TransferResult: Sendable {
 enum TransferEngine {
     private enum Kind { case dir, file(Int64), link(String) }
     private struct Entry { let rel: String; let kind: Kind }
-    private struct Item { let src: URL; let target: URL; let rename: Bool; let entries: [Entry] }
+    private struct Item { let src: URL; var target: URL; let plainFolder: Bool; let rename: Bool; let entries: [Entry] }
     private enum Outcome { case done, cancelled, failed(String) }
     /// Size and modified date, to tell whether a file was saved again since it was copied.
     private struct Stamp: Equatable {
@@ -91,7 +91,8 @@ enum TransferEngine {
     private static let throttle: Double = 0
     #endif
 
-    static func run(sources: [URL], dest: URL, move: Bool,
+    /// `names` gives the name a source should get in `dest` where that isn't its own: undoing a move brings back the old one.
+    static func run(sources: [URL], dest: URL, move: Bool, names: [URL: String] = [:],
                     control: OperationControl, counter: ProgressCounter) -> TransferResult {
         let fm = FileManager.default
         // The real folder, so the checks below see a link to the source's own folder as that folder: a tab opened
@@ -100,6 +101,12 @@ enum TransferEngine {
         var result = TransferResult()
         var items: [Item] = []
         var planned = Set<String>()   // nothing is written while planning, so same-named sources would pick one name
+        func freeName(_ src: URL, plainFolder: Bool) -> URL {
+            let u = FileNaming.unique(dest.appendingPathComponent(names[src] ?? src.lastPathComponent),
+                                      isDirectory: plainFolder, copy: !move, taken: planned)
+            planned.insert(u.path)
+            return u
+        }
 
         // 1. Plan: resolve target names and walk folders so we know the total size up front.
         for src in sources {
@@ -120,13 +127,11 @@ enum TransferEngine {
             }
             // An app, or a document that is really a folder, keeps its ending like a file: "Foo (copy).app".
             let plainFolder = isDir.boolValue && !isLink && values?.isPackage != true
-            let target = FileNaming.unique(dest.appendingPathComponent(src.lastPathComponent),
-                                           isDirectory: plainFolder, copy: !move, taken: planned)
-            planned.insert(target.path)
+            let target = freeName(src, plainFolder: plainFolder)
             counter.update { $0.current = src.lastPathComponent }
 
             if move && Loader.sameVolume(src, dest) {
-                items.append(Item(src: src, target: target, rename: true, entries: []))
+                items.append(Item(src: src, target: target, plainFolder: plainFolder, rename: true, entries: []))
                 counter.update { $0.totalFiles += 1 }
                 continue
             }
@@ -140,7 +145,7 @@ enum TransferEngine {
                                           errors: &result.errors) else {
                 return result
             }
-            items.append(Item(src: src, target: target, rename: false, entries: entries))
+            items.append(Item(src: src, target: target, plainFolder: plainFolder, rename: false, entries: entries))
         }
         if let shortage = shortage(items, dest) {
             result.errors.append(shortage)
@@ -148,8 +153,33 @@ enum TransferEngine {
         }
         counter.update { $0.preparing = false }
 
-        // 2. Execute, one top-level item at a time.
-        var copied: [(item: Item, stamps: [String: Stamp], skipped: [String: String])] = []   // for a move: originals to delete
+        // 2. Execute, one top-level item at a time. Each is copied as "name.partial" and gets its real name only once it is
+        // complete and saved on the drive, so a crash or a lost drive never leaves a broken file that looks finished.
+        typealias Copy = (item: Item, stamps: [String: Stamp], skipped: [String: String])
+        var copied: [Copy] = []   // for a move: originals to delete
+        var pending: [(copy: Copy, target: URL)] = []   // complete, but still "name.partial"
+        var unsaved = false   // clones have no data of their own to wait for
+        var lastNaming = Date.distantPast
+        func namePending() {
+            guard !pending.isEmpty else { return }
+            defer { pending = []; unsaved = false; lastNaming = Date() }
+            if unsaved {
+                counter.update { $0.current = savingText }
+                do { try flush(dest) } catch {
+                    result.errors += pending.map { "“\($0.copy.item.src.lastPathComponent)” may not have been saved completely, so its copy is still called “\($0.copy.item.target.lastPathComponent)”. The original was kept. \(error.localizedDescription)" }
+                    return
+                }
+            }
+            for (copy, target) in pending {
+                var copy = copy
+                do {
+                    copy.item.target = try finalName(copy.item, target) { freeName(copy.item.src, plainFolder: copy.item.plainFolder) }
+                    if move { copied.append(copy) } else { result.pairs.append((copy.item.src, copy.item.target)) }
+                } catch {
+                    result.errors.append("The copy of “\(copy.item.src.lastPathComponent)” is complete, but couldn’t be renamed and is still called “\(copy.item.target.lastPathComponent)”. The original was kept. \(error.localizedDescription)")
+                }
+            }
+        }
         copying: for item in items {
             guard control.checkpoint() else { result.stopped = true; break }
             counter.update { $0.current = item.src.lastPathComponent }
@@ -163,12 +193,17 @@ enum TransferEngine {
                 }
                 continue
             }
+            var item = item
+            let target = item.target
+            item.target = partialName(target)
             var stamps: [String: Stamp]? = move ? [:] : nil
             var skipped: [String: String] = [:]
-            switch copyTree(item, stamps: &stamps, skipped: &skipped, control: control, counter: counter) {
+            switch copyTree(item, stamps: &stamps, skipped: &skipped, unsaved: &unsaved, control: control, counter: counter) {
             case .done:
                 result.errors += skipped.values.filter { !$0.isEmpty }.sorted()
-                if let stamps { copied.append((item, stamps, skipped)) } else { result.pairs.append((item.src, item.target)) }
+                pending.append(((item, stamps ?? [:], skipped), target))
+                // Not after every item: waiting for the drive each time would make many small files slow.
+                if Date().timeIntervalSince(lastNaming) > 2 { namePending() }
             case .cancelled:
                 // copyTree removed the half-copied item; items that finished stay.
                 result.stopped = true
@@ -177,10 +212,11 @@ enum TransferEngine {
                 result.errors.append(msg)
             }
         }
+        namePending()
 
         // 3. A move deletes the originals last, once the copies are really on the other drive.
         guard !copied.isEmpty else { return result }
-        counter.update { $0.current = "Waiting for the drive to save the files…" }   // can take a while, at 100%
+        counter.update { $0.current = savingText }   // can take a while, at 100%
         do { try flush(dest) } catch {
             result.errors.append("The originals were kept, because the copies may not have been saved: \(error.localizedDescription)")
             return result
@@ -193,6 +229,44 @@ enum TransferEngine {
             if FileNaming.occupied(item.target.path) { result.pairs.append((item.src, item.target)) }
         }
         return result
+    }
+
+    private static let savingText = "Waiting for the drive to save the files…"
+
+    /// Where an item is copied until it is complete. Visible, so that what a crash leaves behind can be found and deleted.
+    private static func partialName(_ target: URL) -> URL {
+        var name = target.lastPathComponent
+        while name.utf8.count > 230 { name.removeLast() }   // a name can be 255 long, with the ending
+        return FileNaming.unique(target.deletingLastPathComponent().appendingPathComponent(name + ".partial"),
+                                 isDirectory: false, copy: false)
+    }
+
+    /// Renames a complete copy from its partial name to `target`, or to `another()` name if something took that one
+    /// meanwhile. Never replaces anything. Returns the name it got.
+    private static func finalName(_ item: Item, _ target: URL, another: () -> URL) throws -> URL {
+        let from = item.target.path
+        var target = target, unlocked = false
+        while true {
+            var code = renamex_np(from, target.path, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+            if [ENOTSUP, EINVAL].contains(code) {   // some drives can't refuse to replace, so look first
+                code = FileNaming.occupied(target.path) ? EEXIST : Darwin.rename(from, target.path) == 0 ? 0 : errno
+            }
+            switch code {
+            case 0:
+                if unlocked { applyMetadata(from: item.src, to: target, local: isLocalVolume(target.deletingLastPathComponent())) }
+                return target
+            case EEXIST:
+                target = another()
+            case EPERM where !unlocked, EACCES where !unlocked:
+                // The copy has its original's lock, or its rule against deleting (as Downloads has), and those forbid
+                // renaming too. Taken off for the rename and then put back.
+                unlocked = true
+                lchflags(from, 0)
+                if let none = acl_init(0) { acl_set_link_np(from, ACL_TYPE_EXTENDED, none); acl_free(UnsafeMutableRawPointer(none)) }
+            default:
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+            }
+        }
     }
 
     /// Waits until everything copied to the drive `dir` is on has been written to it. Until then it can be in this Mac's
@@ -271,12 +345,13 @@ enum TransferEngine {
 
     /// `stamps`, if given, gets each file's stamp from just before it was copied, by relative path. Anything inside the
     /// item that can't be copied goes in `skipped` with its error, and the rest is still copied; what is in a skipped
-    /// folder is skipped too, with an empty error, since the folder's own says it.
-    private static func copyTree(_ item: Item, stamps: inout [String: Stamp]?, skipped: inout [String: String],
+    /// folder is skipped too, with an empty error, since the folder's own says it. `unsaved` is set once data was written
+    /// that the drive may not have saved yet.
+    private static func copyTree(_ item: Item, stamps: inout [String: Stamp]?, skipped: inout [String: String], unsaved: inout Bool,
                                  control: OperationControl, counter: ProgressCounter) -> Outcome {
         let fm = FileManager.default
         let local = isLocalVolume(item.target.deletingLastPathComponent())
-        // The target name was picked while planning, so something else may have taken it since.
+        // Something else may have taken the partial name since it was picked.
         // Until our top-level item exists, whatever is there isn't ours to remove.
         var created = false
         func removingPartial(_ outcome: Outcome) -> Outcome {
@@ -304,7 +379,7 @@ enum TransferEngine {
                 case .file(let size):
                     counter.update { $0.current = s.lastPathComponent }
                     stamps?[entry.rel] = Stamp(s.path)
-                    guard try copyFile(s, d, size: size, local: local, control: control, counter: counter) else {
+                    guard try copyFile(s, d, size: size, local: local, unsaved: &unsaved, control: control, counter: counter) else {
                         return removingPartial(.cancelled)
                     }
                     counter.update { $0.files += 1 }
@@ -363,7 +438,7 @@ enum TransferEngine {
     }
 
     /// Copies file data in chunks, checking for pause/stop between chunks. Returns false if cancelled.
-    private static func copyFile(_ s: URL, _ d: URL, size: Int64, local: Bool,
+    private static func copyFile(_ s: URL, _ d: URL, size: Int64, local: Bool, unsaved: inout Bool,
                                  control: OperationControl, counter: ProgressCounter) throws -> Bool {
         // On the same APFS disk, a clone is instant, takes no extra space and keeps metadata, like Finder's copies.
         // Between disks it fails (EXDEV) and the data is copied below.
@@ -377,6 +452,7 @@ enum TransferEngine {
         // Owner-only while copying, so other users can't read a private file mid-copy.
         let outFD = Darwin.open(d.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard outFD >= 0 else { throw posixError() }
+        unsaved = true
         var finished = false
         var closed = false
         defer {
@@ -509,6 +585,7 @@ final class FileOperation: Identifiable {
     let move: Bool
     let sources: [URL]
     let destination: URL
+    let names: [URL: String]
 
     private(set) var phase: Phase = .preparing
     private(set) var totalBytes: Int64 = 0
@@ -530,10 +607,11 @@ final class FileOperation: Identifiable {
     @ObservationIgnored private var lastTick = Date()
     @ObservationIgnored private(set) var activity: NSObjectProtocol?
 
-    init(sources: [URL], destination: URL, move: Bool) {
+    init(sources: [URL], destination: URL, move: Bool, names: [URL: String] = [:]) {
         self.sources = sources
         self.destination = destination
         self.move = move
+        self.names = names
     }
 
     var isActive: Bool { phase == .preparing || phase == .running || phase == .paused }
@@ -618,13 +696,13 @@ final class FileOperation: Identifiable {
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
-        let sources = self.sources, dest = destination, move = self.move
+        let sources = self.sources, dest = destination, move = self.move, names = self.names
         let control = self.control, counter = self.counter
         keepAwake(true)
         // A thread of its own: a copy, even a paused one, would hold one of the few that Swift tasks share, and with
         // enough copies no folder could load anymore.
         let worker = Thread { [weak self] in
-            let result = TransferEngine.run(sources: sources, dest: dest, move: move, control: control, counter: counter)
+            let result = TransferEngine.run(sources: sources, dest: dest, move: move, names: names, control: control, counter: counter)
             Task { @MainActor in self?.finish(result) }
         }
         worker.qualityOfService = .userInitiated

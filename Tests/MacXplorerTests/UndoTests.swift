@@ -13,7 +13,7 @@ import Testing
     let fm = FileManager.default
 
     /// Move a.txt from A to B, put a new a.txt in A, undo (the moved file comes back as "a (2).txt"), redo:
-    /// the redo must move "a (2).txt" again, never the new a.txt.
+    /// the redo must move "a (2).txt" again, to its name from before, never the new a.txt.
     @Test func redoMovesWhatUndoMovedBack() async throws {
         let root = fm.temporaryDirectory.appendingPathComponent("macxplorer-undo-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: root) }
@@ -40,9 +40,40 @@ import Testing
         #expect(text(a.appendingPathComponent("a (2).txt")) == "moved")
 
         um.redo()
-        try await waitFor("the redo") { !ops.hasActiveTransfers && text(b.appendingPathComponent("a (2).txt")) != nil }
-        #expect(text(b.appendingPathComponent("a (2).txt")) == "moved")   // the engine keeps the name it came back with
+        try await waitFor("the redo") { !ops.hasActiveTransfers && text(b.appendingPathComponent("a.txt")) != nil }
+        #expect(text(b.appendingPathComponent("a.txt")) == "moved")
+        #expect(text(a.appendingPathComponent("a (2).txt")) == nil)
         #expect(text(a.appendingPathComponent("a.txt")) == "new")
+    }
+
+    /// A moved file that became "report (2).pdf" because the name was taken gets its own name back on undo, and
+    /// "report (2).pdf" again on redo. The file that had the name stays as it is.
+    @Test func undoOfMoveBringsBackTheName() async throws {
+        let root = fm.temporaryDirectory.appendingPathComponent("macxplorer-undo-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let a = root.appendingPathComponent("A"), b = root.appendingPathComponent("B")
+        for d in [a, b] { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
+        try Data("mine".utf8).write(to: a.appendingPathComponent("report.pdf"))
+        try Data("other".utf8).write(to: b.appendingPathComponent("report.pdf"))
+        func text(_ u: URL) -> String? { try? String(contentsOf: u, encoding: .utf8) }
+
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(a))
+        model.attach(window)
+        defer { model.teardown() }
+        let um = try #require(window.undoManager), ops = Operations.shared
+
+        model.activeTab.transfer([a.appendingPathComponent("report.pdf")], to: b, move: true)
+        try await waitFor("the move") { um.canUndo }
+        #expect(text(b.appendingPathComponent("report (2).pdf")) == "mine")
+        um.undo()
+        try await waitFor("the undo") { !ops.hasActiveTransfers && text(b.appendingPathComponent("report (2).pdf")) == nil }
+        #expect(try fm.contentsOfDirectory(atPath: a.path) == ["report.pdf"])
+        um.redo()
+        try await waitFor("the redo") { !ops.hasActiveTransfers && text(a.appendingPathComponent("report.pdf")) == nil }
+        #expect(text(b.appendingPathComponent("report (2).pdf")) == "mine")
+        #expect(text(b.appendingPathComponent("report.pdf")) == "other")
     }
 
     /// Starts a move in a new tab and returns that tab's id, keeping no reference to the tab itself.
