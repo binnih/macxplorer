@@ -861,21 +861,22 @@ final class TabModel: Identifiable {
     }
 
     func deletePermanently(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        Operations.shared.running += 1
-        Task.detached { [weak self] in
-            var errors: [String] = []
-            for u in urls {
-                do { try FileManager.default.removeItem(at: u) }
-                catch { errors.append("\(u.lastPathComponent): \(error.localizedDescription)") }
-            }
-            let errs = errors
-            await MainActor.run {
-                Operations.shared.running -= 1
-                if !errs.isEmpty { self?.window?.showError(errs.joined(separator: "\n")) }
-                self?.window?.reloadAllTabs()
-            }
+        guard let first = urls.first else { return }
+        run(FileOperation(.delete, urls, in: first.deletingLastPathComponent()) { TransferEngine.delete(urls, control: $0, counter: $1) }) { tab, _ in
+            tab.window?.reloadAllTabs()
         }
+    }
+
+    /// Starts `op`, a job that isn't a copy or move, and when it has ended shows its errors after calling `ended`.
+    private func run(_ op: FileOperation, ended: @escaping @MainActor (TabModel, FileOperation) -> Void) {
+        op.onFinish = { [weak self] op in
+            guard let self else { return }
+            ended(self, op)
+            // Stopping on purpose isn't an error; the panel already says what happened.
+            if op.phase != .cancelled && !op.errors.isEmpty { self.window?.showError(op.errors.joined(separator: "\n")) }
+        }
+        op.start()
+        window?.operationStarted(op)
     }
 
     func emptyTrash() {
@@ -1018,51 +1019,72 @@ final class TabModel: Identifiable {
             window?.showError("Compress items from one folder at a time.")
             return
         }
-        Operations.shared.running += 1
-        Task.detached { [weak self] in
-            // Naming it reads the disk too, so it's done here, off the main thread.
-            var isDir: ObjCBool = false
-            FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir)
-            let base = urls.count == 1 ? (isDir.boolValue ? first.lastPathComponent : first.deletingPathExtension().lastPathComponent) : "Archive"
-            let dest = FileNaming.unique(dir.appendingPathComponent(base + ".zip"), isDirectory: false, copy: false)
-            // Build the archive in a private temporary folder, then move it into place. Moving never follows
-            // a symlink and fails if something appeared at `dest` meanwhile, so the archive can't be redirected.
-            var r = Shell.Result(status: -1, output: "Couldn’t create a temporary folder.")
-            let fm = FileManager.default
-            let sameVolume = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: dir, create: true)
-            // Some network shares can't host one; then use the user's own temporary folder.
-            let fallback = fm.temporaryDirectory.appendingPathComponent("MacXplorer-\(UUID().uuidString)")
-            if let tmpDir = sameVolume ?? ((try? fm.createDirectory(at: fallback, withIntermediateDirectories: false,
-                                                                     attributes: [.posixPermissions: 0o700])) != nil ? fallback : nil) {
-                let tmp = tmpDir.appendingPathComponent(dest.lastPathComponent)
-                // Both packers leave out what's in a folder they can't read and still report success; find doesn't.
-                // ditto also waits forever for data from a named pipe and fails on a socket, so with one of those inside,
-                // `zip` below packs even a single item.
-                let special = Shell.run("/usr/bin/find", [], each: urls.map(\.path), ["(", "-type", "p", "-o", "-type", "s", ")"])
-                if special.status != 0 {
-                    r = special
-                } else if urls.count == 1 && special.output.isEmpty {
-                    // For a file, --keepParent would store the name of the folder it's in.
-                    r = Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc"] + (isDir.boolValue ? ["--keepParent"] : [])
-                                  + [first.path, tmp.path])
-                } else {
-                    r = Self.zip(urls.map(\.lastPathComponent), in: dir, to: tmp)
-                }
-                if r.status == 0 {
-                    do { try FileManager.default.moveItem(at: tmp, to: dest) }
-                    catch { r = Shell.Result(status: -1, output: error.localizedDescription) }
-                }
-                try? FileManager.default.removeItem(at: tmpDir)
+        run(FileOperation(.compress, urls, in: dir) { Self.pack(urls, in: dir, control: $0, counter: $1) }) { $0.showArchiveResult($1, "Compress") }
+    }
+
+    /// Selects what Compress or Extract made, and lets Undo remove it.
+    private func showArchiveResult(_ op: FileOperation, _ name: String) {
+        let made = op.completed.map(\.1)
+        guard !made.isEmpty else { return }
+        registerTrashUndo(name, made)
+        if op.destination.path == location.folderURL?.path { pendingSelection = Set(made.map(\.path)) }
+        reload()
+    }
+
+    private nonisolated static func pack(_ urls: [URL], in dir: URL, control: OperationControl, counter: ProgressCounter) -> TransferResult {
+        // Naming it reads the disk too, so it's done here, off the main thread.
+        let first = urls[0], fm = FileManager.default
+        var isDir: ObjCBool = false
+        fm.fileExists(atPath: first.path, isDirectory: &isDir)
+        let base = urls.count == 1 ? (isDir.boolValue ? first.lastPathComponent : first.deletingPathExtension().lastPathComponent) : "Archive"
+        // Build the archive in a private temporary folder, then move it into place. Moving never follows
+        // a symlink and never replaces anything, so the archive can't be redirected.
+        let sameVolume = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: dir, create: true)
+        // Some network shares can't host one; then use the user's own temporary folder.
+        let fallback = fm.temporaryDirectory.appendingPathComponent("MacXplorer-\(UUID().uuidString)")
+        guard let tmpDir = sameVolume ?? ((try? fm.createDirectory(at: fallback, withIntermediateDirectories: false,
+                                                                 attributes: [.posixPermissions: 0o700])) != nil ? fallback : nil)
+        else { return TransferResult(errors: ["Compression failed.\nCouldn’t create a temporary folder."]) }
+        defer { try? fm.removeItem(at: tmpDir) }
+        let tmp = tmpDir.appendingPathComponent(base + ".zip")
+
+        // Both packers leave out what's in a folder they can't read and still report success; find doesn't.
+        // ditto also waits forever for data from a named pipe and fails on a socket, so with one of those inside,
+        // `zip` below packs even a single item.
+        var r = Shell.run("/usr/bin/find", [], each: urls.map(\.path), ["(", "-type", "p", "-o", "-type", "s", ")"], control: control)
+        guard r.status != 0 || TransferEngine.measure(urls, control: control, counter: counter) else { return TransferResult() }
+        if r.status == 0 {
+            counter.update { $0.preparing = false }
+            if urls.count == 1 && r.output.isEmpty {
+                // For a file, --keepParent would store the name of the folder it's in.
+                r = ditto(first, to: tmp, isDir.boolValue ? ["--keepParent"] : [], control: control, counter: counter)
+            } else {
+                r = zip(urls.map(\.lastPathComponent), in: dir, to: tmp, control: control, counter: counter)
             }
-            let result = r
-            await MainActor.run {
-                Operations.shared.running -= 1
-                guard let self else { return }
-                if result.status != 0 { self.window?.showError("Compression failed.\n\(result.output)"); return }
-                self.registerTrashUndo("Compress", [dest])
-                if dir.path == self.location.folderURL?.path { self.pendingSelection = [dest.path] }
-                self.reload()
+        }
+        if control.isCancelled && r.status != 0 { return TransferResult(stopped: true) }
+        guard r.status == 0 else { return TransferResult(errors: ["Compression failed.\n\(r.output)"]) }
+        // From the fallback folder this is a copy to the share, which takes a while and can be stopped too.
+        var result = TransferEngine.run(sources: [tmp], dest: dir, move: true, control: control, counter: counter)
+        result.stopped = result.pairs.isEmpty && control.isCancelled
+        return result
+    }
+
+    /// Packs with ditto, which names each file and then its size: "copying file ./a ... ", "3000 bytes for ./a".
+    private nonisolated static func ditto(_ source: URL, to archive: URL, _ options: [String], control: OperationControl,
+                                          counter: ProgressCounter) -> Shell.Result {
+        var packed: Int64 = 0
+        return Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "-V"] + options + [source.path, archive.path], control: control,
+                         onRead: { at in counter.update { $0.bytes = packed + at } }) { line in
+            if line.hasPrefix("copying file "), line.hasSuffix(" ... ") {
+                counter.update { $0.current = (String(line.dropFirst(13).dropLast(5)) as NSString).lastPathComponent }
+            } else if let r = line.range(of: " bytes for "), let size = Int64(line[..<r.lowerBound]) {
+                packed += size
+                counter.update { $0.bytes = packed }
+            } else {
+                return [">>> Copying ", "copying symlink ", "linked "].contains { line.hasPrefix($0) }
             }
+            return true
         }
     }
 
@@ -1070,87 +1092,110 @@ final class TabModel: Identifiable {
     /// takes one folder, so copies of the items are put in one. On an APFS disk those are clones, made at once and taking
     /// no space. Elsewhere they would be real copies that may not fit, so there zip packs the items, without the tags.
     /// shortcut: zip fails on a socket, so on those drives Compress stops with its message; filter them if someone needs it.
-    private nonisolated static func zip(_ names: [String], in dir: URL, to archive: URL) -> Shell.Result {
+    private nonisolated static func zip(_ names: [String], in dir: URL, to archive: URL, control: OperationControl,
+                                        counter: ProgressCounter) -> Shell.Result {
         let fm = FileManager.default
         let items = names.map { "./" + $0 }   // "./" keeps names that start with "-" (e.g. "-m") from being read as options
         let tmpDir = archive.deletingLastPathComponent()
         guard (try? dir.resourceValues(forKeys: [.volumeSupportsFileCloningKey]))?.volumeSupportsFileCloning == true,
               Loader.sameVolume(dir, tmpDir) else {
             // -g adds to the archive; without it, every run after the first would copy the whole archive again.
-            return Shell.run("/usr/bin/zip", ["-r", "-y", "-q", "-g", archive.path], each: items, cwd: dir)
+            // It prints each file it has packed, without the size: "  adding: sub/a.txt (deflated 5%)".
+            var packed: Int64 = 0
+            return Shell.run("/usr/bin/zip", ["-r", "-y", "-g", archive.path], each: items, cwd: dir, control: control,
+                             onRead: { at in counter.update { $0.bytes = packed + at } }) { line in
+                guard line.hasPrefix("  adding: "), let end = line.range(of: " (", options: .backwards) else {
+                    return line.hasSuffix("not found or empty")   // the archive, which it is about to make
+                }
+                let file = dir.appendingPathComponent(String(line[..<end.lowerBound].dropFirst(10)))
+                var st = stat()
+                if lstat(file.path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG { packed += st.st_size }
+                counter.update { $0.bytes = packed; $0.current = file.lastPathComponent }
+                return true
+            }
         }
         let stage = tmpDir.appendingPathComponent("MacXplorer-\(UUID().uuidString)")
         do { try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
         catch { return Shell.Result(status: -1, output: error.localizedDescription) }
-        defer {
-            // The copies of locked and read-only items can't be deleted as they are.
-            _ = Shell.run("/usr/bin/chflags", ["-R", "nouchg", stage.path])
-            _ = Shell.run("/bin/chmod", ["-R", "u+rwX", stage.path])
-            try? fm.removeItem(at: stage)
-        }
-        let copied = Shell.run("/bin/cp", ["-Rpc"], each: items, [stage.path], cwd: dir)
+        defer { discard(stage) }
+        let copied = Shell.run("/bin/cp", ["-Rpc"], each: items, [stage.path], cwd: dir, control: control)
         guard copied.status == 0 else { return copied }
         _ = Shell.run("/usr/bin/find", [stage.path, "-type", "p", "-delete"])
-        return Shell.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", stage.path, archive.path])
+        return ditto(stage, to: archive, [], control: control, counter: counter)
+    }
+
+    /// Deletes something the app itself made, also when what's in it is locked or read-only.
+    private nonisolated static func discard(_ u: URL) {
+        guard FileNaming.occupied(u.path), (try? FileManager.default.removeItem(at: u)) == nil else { return }
+        _ = Shell.run("/usr/bin/chflags", ["-R", "nouchg", u.path])
+        _ = Shell.run("/bin/chmod", ["-R", "u+rwX", u.path])
+        try? FileManager.default.removeItem(at: u)
     }
 
     func extract(_ url: URL) {
-        let dir = url.deletingLastPathComponent()
+        run(FileOperation(.extract, [url], in: url.deletingLastPathComponent()) { Self.unpack(url, control: $0, counter: $1) }) {
+            $0.showArchiveResult($1, "Extract")
+        }
+    }
+
+    /// Extracts to "name.partial", which gets its real name once it is complete, as copies do.
+    private nonisolated static func unpack(_ url: URL, control: OperationControl, counter: ProgressCounter) -> TransferResult {
+        let fm = FileManager.default, dir = url.deletingLastPathComponent(), kind = url.pathExtension.lowercased()
         var base = url
         while FileItem.archiveExtensions.contains(base.pathExtension.lowercased()) { base = base.deletingPathExtension() }
-        let name = base.lastPathComponent
         // A lone compressed file ("log.txt.gz", not ".tar.gz") holds one file, not a folder; tar can't read it.
-        let single = ["gz", "bz2", "xz"].contains(url.pathExtension.lowercased())
-            && url.deletingPathExtension().pathExtension.lowercased() != "tar"
-        Operations.shared.running += 1
-        Task.detached { [weak self] in
-            // Naming it reads the disk too, so it's done here, off the main thread.
-            let out = single
-                ? FileNaming.unique(url.deletingPathExtension(), isDirectory: false, copy: false)
-                : FileNaming.unique(dir.appendingPathComponent(name), isDirectory: true, copy: false)
-            let r: Shell.Result
-            var damage: String?
-            if single {
-                r = Shell.run("/usr/bin/gzip", ["-dc", url.path], stdout: out)   // macOS gzip also reads bzip2 and xz
-            } else if url.pathExtension.lowercased() == "zip" {
-                try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-                r = Shell.run("/usr/bin/ditto", ["-x", "-k", url.path, out.path])
-                // ditto doesn't notice that a file came out wrong; tar does, and is much faster at it than unzip. Not after a
-                // failure: for a zip with a password, tar would wait for it in the Terminal the app was started from.
-                if r.status == 0 {
-                    // Without a language, which an app from Finder doesn't have, tar garbles names like "æ.txt".
-                    let check = Shell.run("/bin/sh", ["-c", "LC_ALL=en_US.UTF-8 /usr/bin/tar -xOf \"$0\" > /dev/null", url.path])
-                    let wrong = check.output.components(separatedBy: "\n").filter { $0.contains("bad CRC") }
-                    if !wrong.isEmpty {
-                        damage = "is damaged. It was extracted, but at least these files are wrong or incomplete:\n"
-                            + wrong.map { $0.components(separatedBy: ": ZIP bad CRC")[0] }.joined(separator: "\n")
-                    } else if check.status != 0 && !check.output.contains("Mac metadata") {
-                        // tar can give up before it names a file, also on good zips: those over 4 GB from older Macs. "Mac
-                        // metadata" is only a size limit of its own; it still checks the rest.
-                        damage = "was extracted, but it couldn’t be checked completely. Some files may be wrong or incomplete."
-                    }
-                }
-            } else {
-                try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-                r = Shell.run("/usr/bin/tar", ["-xf", url.path, "-C", out.path])
-            }
-            if r.status != 0 { try? FileManager.default.removeItem(at: out) }
-            else {
-                if !single { Self.unwrapSingleFolder(out) }
-                if url.pathExtension.lowercased() != "zip" { Quarantine.copy(from: url, to: out) }   // ditto already did
-            }
-            await MainActor.run { [damage] in
-                Operations.shared.running -= 1
-                guard let self else { return }
-                if r.status != 0 { self.window?.showError("Extraction failed.\n\(r.output)"); return }
-                self.registerTrashUndo("Extract", [out])
-                if dir.path == self.location.folderURL?.path { self.pendingSelection = [out.path] }
-                self.reload()
-                if let damage {
-                    self.window?.showError("“\(url.lastPathComponent)” \(damage)")
-                }
+        let single = ["gz", "bz2", "xz"].contains(kind) && url.deletingPathExtension().pathExtension.lowercased() != "tar"
+        let wanted = single ? url.deletingPathExtension() : dir.appendingPathComponent(base.lastPathComponent)
+        let part = TransferEngine.partialName(wanted)
+        var result = TransferResult()
+
+        // Progress is how far it is in the archive, which a zip is read through twice.
+        let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        counter.update { $0.totalBytes = kind == "zip" ? size * 2 : size; $0.preparing = false }
+        func onRead(_ at: Int64) { counter.update { $0.bytes = min(at, size) } }
+        let r: Shell.Result
+        if single {
+            r = Shell.run("/usr/bin/gzip", ["-dc", url.path], stdout: part, control: control, onRead: onRead)   // macOS gzip also reads bzip2 and xz
+        } else {
+            try? fm.createDirectory(at: part, withIntermediateDirectories: true)
+            r = kind == "zip" ? Shell.run("/usr/bin/ditto", ["-x", "-k", url.path, part.path], control: control, onRead: onRead)
+                : Shell.run("/usr/bin/tar", ["-xf", url.path, "-C", part.path], control: control, onRead: onRead)
+        }
+        // ditto doesn't notice that a file came out wrong; tar does, and is much faster at it than unzip. Not after a
+        // failure: for a zip with a password, tar would wait for it in the Terminal the app was started from.
+        if kind == "zip" && r.status == 0 {
+            counter.update { $0.current = "Checking the extracted files…" }
+            // Without a language, which an app from Finder doesn't have, tar garbles names like "æ.txt". `exec` makes tar
+            // itself the program that Pause and Stop work on.
+            let check = Shell.run("/bin/sh", ["-c", "export LC_ALL=en_US.UTF-8; exec /usr/bin/tar -xOf \"$0\" > /dev/null", url.path],
+                                  control: control, onRead: { at in counter.update { $0.bytes = size + min(at, size) } })
+            let wrong = check.output.components(separatedBy: "\n").filter { $0.contains("bad CRC") }
+            if !wrong.isEmpty {
+                result.errors = ["“\(url.lastPathComponent)” is damaged. It was extracted, but at least these files are wrong or incomplete:\n"
+                    + wrong.map { $0.components(separatedBy: ": ZIP bad CRC")[0] }.joined(separator: "\n")]
+            } else if check.status != 0 && !check.output.contains("Mac metadata") {
+                // tar can give up before it names a file, also on good zips: those over 4 GB from older Macs. "Mac
+                // metadata" is only a size limit of its own; it still checks the rest.
+                result.errors = ["“\(url.lastPathComponent)” was extracted, but it couldn’t be checked completely. Some files may be wrong or incomplete."]
             }
         }
+        if r.status == 0 && kind != "zip" { Quarantine.copy(from: url, to: part) }   // ditto already did
+        if control.checkpoint() && r.status == 0 {
+            do {
+                let out = FileNaming.unique(wanted, isDirectory: !single, copy: false)
+                try fm.moveItem(at: part, to: out)
+                if !single { unwrapSingleFolder(out) }
+                result.pairs = [(url, out)]
+                return result
+            } catch { result.errors = ["Extraction failed.\n\(error.localizedDescription)"] }
+        } else {
+            result.stopped = control.isCancelled
+            result.errors = result.stopped ? [] : ["Extraction failed.\n\(r.output)"]
+        }
+        counter.update { $0.current = "Removing what was extracted…" }
+        discard(part)
+        if FileNaming.occupied(part.path) { result.errors.append("“\(part.lastPathComponent)” couldn’t be deleted completely. It is not a complete copy of what’s in the archive.") }
+        return result
     }
 
     /// An archive that holds just one folder of its own name (most do) unpacks as that folder, not inside a second

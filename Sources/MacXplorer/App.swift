@@ -38,15 +38,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated { Updates.checkDaily() }
     }
 
-    /// Don't silently kill a copy in progress: ask, then stop cleanly (removing the half-copied item) before quitting.
+    /// Don't silently kill work in progress: ask, then stop cleanly (removing the half-copied item) before quitting.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let ops = MainActor.assumeIsolated { Operations.shared }
-        // `running` counts compress, extract and delete, which can't be stopped cleanly.
+        // `running` counts moves to the Trash, which can't be stopped.
         let busy = MainActor.assumeIsolated { ops.hasActiveTransfers || ops.running > 0 }
         guard busy else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "MacXplorer is still working on files"
-        alert.informativeText = "If you quit now, copies are stopped: items that already finished are kept, and the one in progress is removed. Compressing, extracting or deleting may be left half done."
+        alert.informativeText = "If you quit now, copying, compressing and extracting are stopped: items that already finished are kept, and the one in progress is removed. Deleting is stopped too, but what is already deleted can’t be brought back. Moving to the Trash may be left half done."
         alert.addButton(withTitle: "Keep Working")
         alert.addButton(withTitle: "Stop and Quit")
         guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }

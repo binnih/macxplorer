@@ -12,7 +12,7 @@
 - **File operations**: cut, copy, paste, rename, make links, move to trash or delete permanently, with undo and redo.
 - **Name clashes**: when a copy or move meets a name that is taken, choose Merge (folders), Keep Both, Replace or Skip, for one item or all of them. Replaced items go to the Trash.
 - **Restore from the Trash**: put items back where they came from, also ones trashed in Finder or on another drive.
-- **Transfer progress**: copies and moves can be paused and cancelled, and MacXplorer asks before quitting while one is running.
+- **Progress**: copying, moving, compressing, extracting and deleting can be paused and stopped, and MacXplorer asks before quitting while one is running.
 - **Compress and extract** archives.
 - **Star files** and **bookmark folders**.
 - **Open With** any app, **Open in Terminal**, **Show in Finder** and **Copy Location**.

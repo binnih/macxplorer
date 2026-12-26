@@ -16,6 +16,11 @@ final class OperationControl: @unchecked Sendable {
         return cancelled
     }
 
+    var isPaused: Bool {
+        cond.lock(); defer { cond.unlock() }
+        return paused
+    }
+
     func pause() { cond.lock(); paused = true; cond.unlock() }
 
     func resume() {
@@ -418,7 +423,7 @@ enum TransferEngine {
     private static let savingText = "Waiting for the drive to save the files…"
 
     /// Where an item is copied until it is complete. Visible, so that what a crash leaves behind can be found and deleted.
-    private static func partialName(_ target: URL) -> URL {
+    static func partialName(_ target: URL) -> URL {
         FileNaming.unique(target.deletingLastPathComponent().appendingPathComponent(shortened(target) + ".partial"),
                           isDirectory: false, copy: false)
     }
@@ -483,6 +488,55 @@ enum TransferEngine {
         let most = max(Int64(free), clearable ?? 0)
         guard needed > most else { return nil }
         return "There isn’t enough free space on “\(v.volumeLocalizedName ?? dest.lastPathComponent)”: \(Fmt.bytes(needed)) needed, \(Fmt.bytes(most)) free."
+    }
+
+    /// Adds up the files in `urls` for the progress bar. Returns false once stopped.
+    static func measure(_ urls: [URL], control: OperationControl, counter: ProgressCounter) -> Bool {
+        var unreadable: [String] = []   // the work itself reports these
+        return urls.allSatisfy { u in
+            let type = (try? u.resourceValues(forKeys: [.fileResourceTypeKey]))?.fileResourceType
+            return control.checkpoint() && enumerate(u, isDir: type == .directory, isLink: type == .symbolicLink, control: control,
+                                                     counter: counter, errors: &unreadable) != nil
+        }
+    }
+
+    /// Deletes `urls` for good. After Stop, `counter` says how many files are already gone.
+    static func delete(_ urls: [URL], control: OperationControl, counter: ProgressCounter) -> TransferResult {
+        /// macOS asks it before deleting each item, also inside folders.
+        final class Watcher: NSObject, FileManagerDelegate {
+            let control: OperationControl, counter: ProgressCounter
+            var stopped = false
+            init(_ control: OperationControl, _ counter: ProgressCounter) { self.control = control; self.counter = counter }
+
+            private func count(_ u: URL, _ change: Int) {
+                var st = stat()
+                guard lstat(u.path, &st) == 0, [S_IFREG, S_IFLNK].contains(st.st_mode & S_IFMT) else { return }   // what `enumerate` counts
+                counter.update { $0.files += change; $0.current = u.lastPathComponent }
+            }
+            func fileManager(_ fileManager: FileManager, shouldRemoveItemAt u: URL) -> Bool {
+                guard control.checkpoint() else { stopped = true; return false }
+                count(u, 1)
+                return true
+            }
+            func fileManager(_ fileManager: FileManager, shouldProceedAfterError error: any Error, removingItemAt u: URL) -> Bool {
+                count(u, -1)   // still there
+                return false
+            }
+        }
+        var result = TransferResult()
+        guard measure(urls, control: control, counter: counter) else { return result }
+        counter.update { $0.totalBytes = 0; $0.preparing = false }   // deleting takes as long for a big file as for a small one
+        let fm = FileManager(), watcher = Watcher(control, counter)
+        fm.delegate = watcher
+        withExtendedLifetime(watcher) {
+            for u in urls {
+                var failure: String?
+                do { try fm.removeItem(at: u) } catch { failure = "\(u.lastPathComponent): \(error.localizedDescription)" }
+                if watcher.stopped { result.stopped = true; return }
+                if let failure { result.errors.append(failure) } else { result.pairs.append((u, u)) }
+            }
+        }
+        return result
     }
 
     private static func enumerate(_ src: URL, isDir: Bool, isLink: Bool,
@@ -787,19 +841,22 @@ enum TransferEngine {
     }
 }
 
-// MARK: - One copy/move job, as the UI sees it
+// MARK: - One job, as the UI sees it
 
 @MainActor @Observable
 final class FileOperation: Identifiable {
     enum Phase { case preparing, running, paused, finished, cancelled, failed }
 
+    enum Job { case copy, move, compress, extract, delete }
+    typealias Work = @Sendable (OperationControl, ProgressCounter) -> TransferResult
+
     let id = UUID()
-    let move: Bool
+    let job: Job
     let sources: [URL]
     let destination: URL
-    let names: [URL: String]
     let restores: Bool   // from the Trash
-    let resolve: ClashResolver?
+    private let work: Work
+    var move: Bool { job == .move }
 
     private(set) var phase: Phase = .preparing
     private(set) var totalBytes: Int64 = 0
@@ -824,11 +881,19 @@ final class FileOperation: Identifiable {
 
     init(sources: [URL], destination: URL, move: Bool, names: [URL: String] = [:], restores: Bool = false, resolve: ClashResolver? = nil) {
         self.restores = restores
-        self.resolve = resolve
         self.sources = sources
         self.destination = destination
-        self.move = move
-        self.names = names
+        job = move ? .move : .copy
+        work = { TransferEngine.run(sources: sources, dest: destination, move: move, names: names, resolve: resolve, control: $0, counter: $1) }
+    }
+
+    /// `work` runs on its own thread.
+    init(_ job: Job, _ sources: [URL], in folder: URL, work: @escaping Work) {
+        self.job = job
+        self.sources = sources
+        self.work = work
+        destination = folder
+        restores = false
     }
 
     var isActive: Bool { phase == .preparing || phase == .running || phase == .paused }
@@ -840,7 +905,33 @@ final class FileOperation: Identifiable {
         return min(1, Double(doneBytes) / Double(totalBytes))
     }
 
-    private var verb: (active: String, done: String) { move ? ("Moving", "Moved") : ("Copying", "Copied") }
+    private var verb: (active: String, done: String) {
+        switch job {
+        case .copy: return ("Copying", "Copied")
+        case .move: return ("Moving", "Moved")
+        case .compress: return ("Compressing", "Compressed")
+        case .extract: return ("Extracting", "Extracted")
+        case .delete: return ("Deleting", "Deleted")
+        }
+    }
+
+    var icon: String {
+        switch job {
+        case .copy: return "doc.on.doc.fill"
+        case .move: return "arrow.right.doc.on.clipboard"
+        case .compress, .extract: return "archivebox.fill"
+        case .delete: return "trash.fill"
+        }
+    }
+
+    var stopHelp: String {
+        switch job {
+        case .copy, .move: return "Stop — finished items are kept, the one in progress is removed"
+        case .compress: return "Stop — the unfinished archive is removed"
+        case .extract: return "Stop — what was extracted so far is removed"
+        case .delete: return "Stop — files already deleted can’t be brought back"
+        }
+    }
 
     private var what: String {
         sources.count == 1 ? "“\(sources[0].lastPathComponent)”" : "\(sources.count) items"
@@ -849,6 +940,14 @@ final class FileOperation: Identifiable {
     private var whereTo: String { restores ? "where \(sources.count == 1 ? "it was" : "they were")" : "“\(Location.displayName(destination))”" }
 
     var title: String {
+        if ![.copy, .move].contains(job) {
+            switch phase {
+            case .preparing, .running, .paused: return "\(verb.active) \(what)"
+            case .finished: return "\(verb.done) \(what)"
+            case .cancelled: return "\(verb.active) \(what) stopped"
+            case .failed: return "\(verb.active) \(what) failed"
+            }
+        }
         switch phase {
         case .preparing, .running, .paused: return "\(verb.active) \(what) to \(whereTo)"
         case .finished where completed.isEmpty && result.skipped > 0: return "Nothing was \(verb.done.lowercased()) to \(whereTo)"
@@ -859,14 +958,16 @@ final class FileOperation: Identifiable {
     }
 
     var detail: String {
-        let done = Fmt.bytes(doneBytes), total = Fmt.bytes(totalBytes)
+        let total = Fmt.bytes(totalBytes)
+        let progress = job == .delete ? "\(doneFiles) of \(totalFiles) file\(totalFiles == 1 ? "" : "s")" : "\(Fmt.bytes(doneBytes)) of \(total)"
         switch phase {
         case .preparing:
             return "Preparing… \(totalFiles) file\(totalFiles == 1 ? "" : "s"), \(total)"
         case .running:
-            var parts = ["\(done) of \(total)"]
+            if job == .delete { return progress }
+            var parts = job == .extract ? [] : [progress]
             if bytesPerSecond > 1 {
-                parts.append("\(Fmt.bytes(Int64(bytesPerSecond)))/s")
+                if job != .extract { parts.append("\(Fmt.bytes(Int64(bytesPerSecond)))/s") }
                 let remaining = Double(max(totalBytes - doneBytes, 0)) / bytesPerSecond
                 parts.append(Self.eta(remaining))
             } else {
@@ -874,15 +975,33 @@ final class FileOperation: Identifiable {
             }
             return parts.joined(separator: " — ")
         case .paused:
-            return "Paused — \(done) of \(total), file \(min(doneFiles + 1, totalFiles)) of \(totalFiles)"
+            if job == .extract { return "Paused" }
+            if job == .compress || job == .delete { return "Paused — \(progress)" }
+            return "Paused — \(progress), file \(min(doneFiles + 1, totalFiles)) of \(totalFiles)"
         case .finished:
             let secs = (endDate ?? Date()).timeIntervalSince(startDate)
             let skipped = result.skipped == 0 ? "" : " — \(result.skipped) skipped"
             let tail = errors.isEmpty ? "" : " — \(errors.count) problem\(errors.count == 1 ? "" : "s")"
-            return "\(doneFiles) file\(doneFiles == 1 ? "" : "s"), \(Fmt.bytes(max(doneBytes, totalBytes))) in \(Self.duration(secs))\(skipped)\(tail)"
+            let files = "\(doneFiles) file\(doneFiles == 1 ? "" : "s")", bytes = Fmt.bytes(max(doneBytes, totalBytes))
+            let amount: String
+            switch job {
+            case .copy, .move: amount = "\(files), \(bytes)"
+            case .compress: amount = bytes
+            case .extract: amount = "Done"
+            case .delete: amount = files
+            }
+            return "\(amount) in \(Self.duration(secs))\(skipped)\(tail)"
         case .cancelled:
             // The counter stays as the worker left it, so this says whether copying had begun.
-            if counter.snapshot.preparing { return "Stopped before anything was \(move ? "moved" : "copied")" }
+            if counter.snapshot.preparing { return "Stopped before anything was \(verb.done.lowercased())" }
+            switch job {
+            case .copy, .move: break
+            case .compress: return errors.isEmpty ? "The unfinished archive was removed" : "Stopped"
+            case .extract: return errors.isEmpty ? "What was extracted so far was removed" : "Stopped"
+            case .delete:
+                return doneFiles == 0 ? "Stopped before any file was deleted"
+                    : "\(progress) \(doneFiles == 1 ? "was" : "were") already deleted and can’t be brought back. The rest was kept."
+            }
             if result.merged { return "Stopped after \(completed.count) item\(completed.count == 1 ? "" : "s") — the unfinished item was removed" }
             return "Stopped after \(completed.count) of \(sources.count) item\(sources.count == 1 ? "" : "s") — the unfinished item was removed"
         case .failed:
@@ -916,13 +1035,12 @@ final class FileOperation: Identifiable {
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
-        let sources = self.sources, dest = destination, move = self.move, names = self.names, resolve = self.resolve
-        let control = self.control, counter = self.counter
+        let work = self.work, control = self.control, counter = self.counter
         keepAwake(true)
         // A thread of its own: a copy, even a paused one, would hold one of the few that Swift tasks share, and with
         // enough copies no folder could load anymore.
         let worker = Thread { [weak self] in
-            let result = TransferEngine.run(sources: sources, dest: dest, move: move, names: names, resolve: resolve, control: control, counter: counter)
+            let result = work(control, counter)
             Task { @MainActor in self?.finish(result) }
         }
         worker.qualityOfService = .userInitiated
@@ -932,7 +1050,7 @@ final class FileOperation: Identifiable {
     /// While on, the Mac doesn't go to sleep by itself and macOS doesn't slow MacXplorer down in the background.
     private func keepAwake(_ on: Bool) {
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
-        activity = on ? ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Copying files") : nil
+        activity = on ? ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Working on files") : nil
     }
 
     func pause() {
@@ -1047,7 +1165,7 @@ extension Clash {
 final class Operations {
     static let shared = Operations()
 
-    /// Other background work without its own progress (compress, extract, delete).
+    /// Other background work without its own progress (moving to the Trash, emptying it through Finder).
     var running = 0
     private(set) var transfers: [FileOperation] = []
 
@@ -1086,6 +1204,6 @@ final class Operations {
 
     func updateDockBadge() {
         let n = active.count
-        NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
+        NSApplication.shared.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
     }
 }

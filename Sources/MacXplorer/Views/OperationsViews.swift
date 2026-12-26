@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// Toolbar button: a ring that fills as copies progress (orange when paused). Click for details.
+/// Toolbar button: a ring that fills as file operations progress (orange when paused). Click for details.
 struct OperationsButton: View {
     @Bindable var model: WindowModel
 
@@ -102,7 +102,7 @@ struct OperationRow: View {
         case .finished: return "checkmark.circle.fill"
         case .cancelled: return "stop.circle.fill"
         case .failed: return "exclamationmark.triangle.fill"
-        default: return op.move ? "arrow.right.doc.on.clipboard" : "doc.on.doc.fill"
+        default: return op.icon
         }
     }
 
@@ -154,6 +154,7 @@ struct OperationRow: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if op.isActive {
                 Button { op.togglePause() } label: {
@@ -170,9 +171,9 @@ struct OperationRow: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Stop — finished items are kept, the one in progress is removed")
+                .help(op.stopHelp)
                 .accessibilityLabel("Stop")
-            } else if op.phase == .finished {
+            } else if op.phase == .finished && op.job != .delete {
                 Button {
                     model.activeTab.go(to: .folder(op.destination), select: op.completed.map(\.1))
                     model.showOperations = false
@@ -190,7 +191,7 @@ struct OperationRow: View {
     }
 }
 
-/// A slim bar along the bottom of the window while copies are running, so progress is visible
+/// A slim bar along the bottom of the window while file operations are running, so progress is visible
 /// even with the popover closed.
 struct OperationsStrip: View {
     let model: WindowModel
@@ -201,7 +202,7 @@ struct OperationsStrip: View {
         if !active.isEmpty {
             let op = active[0]
             HStack(spacing: 10) {
-                Image(systemName: op.move ? "arrow.right.doc.on.clipboard" : "doc.on.doc.fill")
+                Image(systemName: op.icon)
                     .foregroundStyle(ops.anyPaused ? Color.orange : Color.accentColor)
                 Text(active.count == 1 ? op.title : "\(active.count) file operations")
                     .lineLimit(1)
@@ -222,7 +223,7 @@ struct OperationsStrip: View {
                 .help(ops.anyPaused ? "Resume" : "Pause")
                 Button { ops.cancelAll() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless)
-                    .help("Stop")
+                    .help(active.count == 1 ? op.stopHelp : "Stop")
                     .accessibilityLabel("Stop")
                 Button { model.showOperations = true } label: { Image(systemName: "chevron.up") }
                     .buttonStyle(.borderless)
