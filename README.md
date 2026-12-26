@@ -10,6 +10,7 @@
 - **Path bar**: click any part of the path, or type a location directly (⌘L).
 - **Search**: just start typing, and filter by kind (folders, documents, pictures, music, videos, archives).
 - **File operations**: cut, copy, paste, rename, make links, move to trash or delete permanently, with undo and redo.
+- **Name clashes**: when a copy or move meets a name that is taken, choose Merge (folders), Keep Both, Replace or Skip, for one item or all of them. Replaced items go to the Trash.
 - **Transfer progress**: copies and moves can be paused and cancelled, and MacXplorer asks before quitting while one is running.
 - **Compress and extract** archives.
 - **Star files** and **bookmark folders**.

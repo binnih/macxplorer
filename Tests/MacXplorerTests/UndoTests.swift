@@ -64,7 +64,7 @@ import Testing
         defer { model.teardown() }
         let um = try #require(window.undoManager), ops = Operations.shared
 
-        model.activeTab.transfer([a.appendingPathComponent("report.pdf")], to: b, move: true)
+        model.activeTab.transfer([a.appendingPathComponent("report.pdf")], to: b, move: true, resolve: { _ in (.keepBoth, false) })
         try await waitFor("the move") { um.canUndo }
         #expect(text(b.appendingPathComponent("report (2).pdf")) == "mine")
         um.undo()
