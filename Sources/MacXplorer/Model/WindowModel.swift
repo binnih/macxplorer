@@ -13,6 +13,13 @@ struct Toast: Identifiable, Equatable {
     let canUndo: Bool
 }
 
+/// A rename that waits for an answer, because it changes the file's extension from `old` to `new` (empty: none).
+struct ExtensionChange {
+    let url: URL, name: String, old: String, new: String
+    /// The new name with the old extension.
+    var kept: String { (new.isEmpty ? name : String(name.dropLast(new.count + 1))) + "." + old }
+}
+
 /// One window: its tabs, dialogs and keyboard handling.
 @MainActor @Observable
 final class WindowModel {
@@ -26,6 +33,7 @@ final class WindowModel {
     @ObservationIgnored var newFileTemplate: URL?
     var renamePrompt = false
     @ObservationIgnored var renameURL: URL?
+    var extensionChange: ExtensionChange?
     var deletePrompt = false
     var deleteURLs: [URL] = []
     var deleteNoTrash = false   // asked instead of Move to Trash, on a drive that has none

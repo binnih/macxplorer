@@ -136,6 +136,32 @@ import Testing
         #expect((try? Data(contentsOf: mount.appendingPathComponent("src/big.bin"))) == big)
     }
 
+    /// A copy that couldn't get its original's tags must not cost the original. On a FAT drive tags go in a file "._name";
+    /// a folder with that name stands in for a drive that can't store them.
+    @Test func moveKeepsOriginalsWhoseTagsWereNotCopied() throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive(format: "MS-DOS")
+        defer { detach(mount) }
+        let tag = "com.apple.metadata:_kMDItemUserTags"
+        let good = root.appendingPathComponent("good.txt"), bad = root.appendingPathComponent("bad.txt"), system = root.appendingPathComponent("system.txt")
+        let inner = src.appendingPathComponent("sub/a.txt"), link = src.appendingPathComponent("link")
+        for u in [good, bad, system] { try Data("x".utf8).write(to: u) }
+        for u in [good, bad, inner, link] { #expect(setxattr(u.path, tag, "red", 3, 0, XATTR_NOFOLLOW) == 0) }
+        #expect(setxattr(system.path, "com.apple.lastuseddate#PS", "x", 1, 0, 0) == 0)   // nobody misses this one
+        for name in ["bad.txt", "system.txt"] {
+            try fm.createDirectory(at: mount.appendingPathComponent("._\(name).partial"), withIntermediateDirectories: true)
+        }
+
+        let r = run([good, bad, system, src], to: mount, move: true)
+        #expect(r.errors.count == 1 && r.errors.first?.contains("“bad.txt”") == true, "\(r.errors)")
+        #expect(r.pairs.map(\.0) == [good, system, src])
+        #expect(getxattr(bad.path, tag, nil, 0, 0, 0) == 3 && fm.fileExists(atPath: mount.path + "/bad.txt"))
+        for u in [good, system, src] { #expect(!fm.fileExists(atPath: u.path)) }
+        for path in ["good.txt", "src/sub/a.txt", "src/link"] {
+            #expect(getxattr(mount.path + "/" + path, tag, nil, 0, 0, XATTR_NOFOLLOW) == 3, "\(path)")
+        }
+    }
+
     /// Half-way through a copy, which is what a crash or a lost drive would leave, nothing has the real name yet. Stop
     /// removes it.
     @Test(arguments: ["big.bin", ""]) func unfinishedCopyNeverHasTheRealName(_ part: String) async throws {
@@ -714,6 +740,29 @@ import Testing
         try Data("n".utf8).write(to: notes)
         await model.activeTab.rename(notes, to: "Notes.txt")?.value
         #expect(try fm.contentsOfDirectory(atPath: dest.path) == ["Notes.txt"])
+    }
+
+    /// A file that would lose or change its extension is renamed only once that is confirmed; a folder has none.
+    @MainActor @Test func extensionChangeIsAskedAbout() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let model = WindowModel(location: .folder(dest))
+        defer { model.teardown() }
+        for (from, to, kept) in [("a.txt", "b", "b.txt"), ("a.txt", "b.md", "b.txt"), ("a.tar.gz", "b", "b.tar.gz"), ("a.txt", "v1.2", "v1.2.txt"),
+                                 ("a.txt", "b.TXT", nil), ("a", "b.txt", nil), ("v1.2", "v1.3", nil), ("Mr. X", "Y", nil), (".env", "env", nil)] as [(String, String, String?)] {
+            let url = dest.appendingPathComponent(from)
+            try Data().write(to: url)
+            await model.activeTab.rename(url, to: to)?.value
+            #expect(model.extensionChange?.kept == kept, "\(from) to \(to)")
+            #expect(fm.fileExists(atPath: url.path) == (kept != nil), "\(from) to \(to)")
+            if kept != nil { await model.activeTab.rename(url, to: to, confirmed: true)?.value }
+            #expect(fm.fileExists(atPath: dest.path + "/" + to))
+            model.extensionChange = nil
+            try fm.removeItem(at: dest.appendingPathComponent(to))
+        }
+        let folder = dest.appendingPathComponent("old.stuff")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        await model.activeTab.rename(folder, to: "stuff")?.value
+        #expect(model.extensionChange == nil && fm.fileExists(atPath: dest.path + "/stuff"))
     }
 
     /// New Document, Make Link, Compress, New Folder and a typed location read and write the disk in the background

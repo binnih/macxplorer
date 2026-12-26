@@ -320,8 +320,14 @@ enum TransferEngine {
             return result
         }
         for (item, stamps, skipped) in copied {
-            if !removeCopied(item, stamps, skipped: skipped, control: control) {
+            var bare: [String] = []
+            if !removeCopied(item, stamps, skipped: skipped, bare: &bare, control: control) {
                 result.errors.append("“\(item.src.lastPathComponent)” wasn’t moved completely: some items weren’t copied, were changed during the move, no longer had their copy or couldn’t be removed, and were left in the original location.")
+            }
+            if let first = bare.last {   // outer ones come last
+                let others = bare.count > 1 ? " and \(bare.count - 1) more" : ""
+                result.errors.append("“\(first)”\(others) couldn’t be copied with all Finder tags, comments or other extra information, so the original was kept too. If you don’t need that information, you can delete the original.")
+                if item.entries.count == 1 { continue }   // still where it was
             }
             // Without its copy the item wasn't moved, so its star and bookmark stay with the original.
             if FileNaming.occupied(item.target.path) { result.pairs.append((item.src, item.target)) }
@@ -556,6 +562,9 @@ enum TransferEngine {
                     try fm.createDirectory(at: d, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
                 case .link(let dest):
                     try fm.createSymbolicLink(atPath: d.path, withDestinationPath: dest)
+                    if listxattr(s.path, nil, 0, XATTR_NOFOLLOW) > 0 {
+                        _ = copyfile(s.path, d.path, nil, copyfile_flags_t(COPYFILE_XATTR | COPYFILE_NOFOLLOW))
+                    }
                     counter.update { $0.files += 1 }
                 case .file(let size):
                     counter.update { $0.current = s.lastPathComponent }
@@ -590,18 +599,21 @@ enum TransferEngine {
     /// After copying between volumes for a move, removes only what was copied, deepest first. Anything the copy
     /// didn't include (`skipped`, sockets, pipes, files added or saved again during the move) stays, along with the
     /// folders holding it. So does anything whose copy is gone: until now both could be seen, so the user may have taken
-    /// the copy for a spare one and deleted it, or the drive may be lost. Returns false if anything was left behind.
+    /// the copy for a spare one and deleted it, or the drive may be lost. An item whose copy lacks its tags stays too, with its
+    /// name in `bare`. Returns false if anything else was left behind.
     private static func removeCopied(_ item: Item, _ stamps: [String: Stamp], skipped: [String: String],
-                                     control: OperationControl) -> Bool {
+                                     bare: inout [String], control: OperationControl) -> Bool {
         var clean = skipped.isEmpty
         for entry in item.entries.reversed() where skipped[entry.rel] == nil {
             let s = entry.rel.isEmpty ? item.src : item.src.appendingPathComponent(entry.rel)
             let d = entry.rel.isEmpty ? item.target : item.target.appendingPathComponent(entry.rel)
             _ = control.checkpoint()   // Pause holds this too; after Stop, what was copied is still moved
             guard FileNaming.occupied(d.path) else { clean = false; continue }
+            guard hasAttributes(of: s, d) else { bare.append(s.lastPathComponent); continue }
             switch entry.kind {
             case .dir:
-                if Darwin.rmdir(s.path) != 0 { clean = false }   // fails, by design, if anything is still inside
+                // Fails, by design, if anything is still inside.
+                if Darwin.rmdir(s.path) != 0 && (errno != ENOTEMPTY || bare.isEmpty) { clean = false }
             case .file:
                 guard let now = Stamp(s.path) else { if errno != ENOENT { clean = false }; continue }
                 if now != stamps[entry.rel] || (Darwin.unlink(s.path) != 0 && errno != ENOENT) { clean = false }
@@ -612,6 +624,23 @@ enum TransferEngine {
             }
         }
         return clean
+    }
+
+    /// Whether the copy `d` has the extended attributes of `s` that someone could miss: Finder's tags, comments and labels,
+    /// resource forks, and what other apps added. The rest is macOS's own bookkeeping, some of which can't be copied.
+    /// Looks at the copy itself, since `copyfile` doesn't report every failure.
+    private static func hasAttributes(of s: URL, _ d: URL) -> Bool {
+        let length = listxattr(s.path, nil, 0, XATTR_NOFOLLOW)
+        guard length > 0 else { return length == 0 || [ENOTSUP, EPERM, ENOENT].contains(errno) }
+        var list = [UInt8](repeating: 0, count: length)
+        guard listxattr(s.path, &list, length, XATTR_NOFOLLOW) == length else { return false }
+        let finder = ["com.apple.metadata:_kMDItemUserTags", "com.apple.metadata:kMDItemFinderComment", "com.apple.FinderInfo", "com.apple.ResourceFork"]
+        return list.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+            .filter { !$0.hasPrefix("com.apple.") || finder.contains($0) }
+            .allSatisfy { name in
+                let size = getxattr(s.path, name, nil, 0, 0, XATTR_NOFOLLOW)
+                return size >= 0 && getxattr(d.path, name, nil, 0, 0, XATTR_NOFOLLOW) == size
+            }
     }
 
     private static func posixError() -> NSError {
