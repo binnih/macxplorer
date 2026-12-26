@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import MacXplorer
 
@@ -103,6 +104,26 @@ import Testing
         model.closeTab(moveInNewTab(model, proj, to: b))
         try await waitFor("the move") { !Operations.shared.hasActiveTransfers && lib.bookmarks != [proj.path] }
         #expect(lib.bookmarks == [b.appendingPathComponent("proj").path])
+    }
+
+    /// Asking for the same name twice in a row: the field has it both times (it was empty the second time).
+    @Test func renameFieldHasTheNameEachTime() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let model = WindowModel(location: .folder(fm.temporaryDirectory))
+        window.contentView = NSHostingView(rootView: Color.clear.modifier(DialogsModifier(model: model)))
+        window.orderFrontRegardless()
+        defer { window.close() }
+        func views(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(views) }
+        func shown() -> [NSView] { window.attachedSheet?.contentView.map(views) ?? [] }
+        for _ in 1...2 {
+            model.promptRename(fm.temporaryDirectory.appendingPathComponent("a.txt"))
+            try await waitFor("the name") { shown().contains { ($0 as? NSTextField)?.isEditable == true && ($0 as? NSTextField)?.stringValue == "a.txt" } }
+            let cancel = shown().compactMap { $0 as? NSButton }.first { $0.title == "Cancel" }
+            try #require(cancel).performClick(nil)
+            try await waitFor("the end of the question") { window.attachedSheet == nil && !model.renamePrompt }
+        }
     }
 
     /// Undo and redo of a rename run off the main thread, yet the redo must still be filed as the redo; the folder's
