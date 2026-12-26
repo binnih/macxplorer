@@ -870,9 +870,9 @@ final class TabModel: Identifiable {
     // call waits on the server, and one that stopped answering would freeze the window until macOS gives up. Making a
     // URL without isDirectory asks the disk too.
 
-    /// Returns the work, which runs in the background.
+    /// Returns the work, which runs in the background. Asks first if a file would lose or change its extension, unless `confirmed`.
     @discardableResult
-    func rename(_ url: URL, to newName: String) -> Task<Void, Never>? {
+    func rename(_ url: URL, to newName: String, confirmed: Bool = false) -> Task<Void, Never>? {
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name != url.lastPathComponent else { return nil }
         guard !name.contains("/") else { window?.showError("File names cannot contain “/”."); return nil }
@@ -880,7 +880,18 @@ final class TabModel: Identifiable {
         // A case-only change "exists" on a case-insensitive disk; moveItem still renames it there, and on a
         // case-sensitive disk it refuses to replace the other file (rename(2) would overwrite it).
         let caseOnly = dest.path.lowercased() == url.path.lowercased()
+        let old = FileNaming.kind(url.lastPathComponent), new = FileNaming.kind(name)
         return Task {
+            if !confirmed && !old.isEmpty && old.lowercased() != new.lowercased() {
+                let plainFolder = await inBackground {
+                    let v = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+                    return v?.isDirectory == true && v?.isPackage != true
+                }
+                if !plainFolder {
+                    window?.extensionChange = ExtensionChange(url: url, name: name, old: old, new: new)
+                    return
+                }
+            }
             let failure = await inBackground { () -> String? in
                 if !caseOnly && FileManager.default.fileExists(atPath: dest.path) {
                     return "The name “\(name)” is already used in this location. Please use a different name."

@@ -625,6 +625,16 @@ struct DialogsModifier: ViewModifier {
             } message: {
                 Text("Rename “\(model.renameURL?.lastPathComponent ?? "")”")
             }
+            .alert(model.extensionChange.map { $0.new.isEmpty ? "Remove the extension “.\($0.old)”?" : "Change the extension from “.\($0.old)” to “.\($0.new)”?" } ?? "",
+                   isPresented: Binding(get: { model.extensionChange != nil }, set: { if !$0 { model.extensionChange = nil } }),
+                   presenting: model.extensionChange) { c in
+                Button("Keep .\(c.old)") { model.activeTab.rename(c.url, to: c.kept, confirmed: true) }
+                    .keyboardShortcut(.defaultAction)
+                Button(c.new.isEmpty ? "Remove" : "Use .\(c.new)") { model.activeTab.rename(c.url, to: c.name, confirmed: true) }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("The file may then open in another app, or not at all.")
+            }
             .alert(model.deleteURLs.count == 1 ? "Permanently delete “\(model.deleteURLs[0].lastPathComponent)”?"
                                                : "Permanently delete \(model.deleteURLs.count) selected items?",
                    isPresented: $model.deletePrompt) {

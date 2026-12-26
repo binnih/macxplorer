@@ -279,6 +279,13 @@ enum FileNaming {
         }
     }
 
+    /// The ending that says what kind of file it is, "tar.gz" as one. Empty for the "2" of "Report 1.2".
+    static func kind(_ name: String) -> String {
+        let ext = (name as NSString).pathExtension
+        guard !ext.allSatisfy(\.isNumber) else { return "" }
+        return ((name as NSString).deletingPathExtension as NSString).pathExtension.lowercased() == "tar" ? String(name.suffix(ext.count + 4)) : ext
+    }
+
     static func isAncestor(_ a: String, of b: String) -> Bool {
         if a == b { return true }
         let prefix = a.hasSuffix("/") ? a : a + "/"
