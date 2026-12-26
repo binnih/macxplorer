@@ -122,6 +122,13 @@ enum Location: Hashable, Sendable {
 
     var isTrash: Bool { folderURL?.path == Location.trashURL.path }
 
+    /// Whether an item is directly in the Trash, the home folder's or another drive's.
+    static func inTrash(_ item: URL) -> Bool {
+        let folder = item.deletingLastPathComponent().path
+        return folder == trashURL.path || folder.hasSuffix("/" + trashOnDrive)
+    }
+    static let trashOnDrive = ".Trashes/\(getuid())"
+
     var title: String {
         switch self {
         case .recent: return "Recent"
@@ -394,6 +401,19 @@ enum Loader {
         let urls = try FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: FileItem.resourceKeys, options: [])
         return urls.compactMap { FileItem(url: $0, countChildren: countChildren) }
+    }
+
+    /// The home folder's Trash and those of the other drives, like Finder's. Not of network drives: one that stopped
+    /// answering would keep the whole Trash from opening.
+    /// shortcut: only the home folder's is watched for changes by other apps; watch the others if Reload becomes a nuisance.
+    static func trash() throws -> [FileItem] {
+        let home = try list(Location.trashURL, countChildren: false)
+        let drives = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeIsLocalKey], options: [.skipHiddenVolumes]) ?? []
+        return home + trashed(on: drives.filter { $0.path != "/" && (try? $0.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == true })
+    }
+
+    static func trashed(on drives: [URL]) -> [FileItem] {
+        drives.flatMap { (try? list($0.appendingPathComponent(Location.trashOnDrive, isDirectory: true), countChildren: false)) ?? [] }
     }
 
     static func recent() -> [FileItem] {

@@ -546,6 +546,10 @@ struct TrashBanner: View {
         HStack {
             Text("Trash").font(.headline)
             Spacer()
+            let selected = model.activeTab.selectedItems.map(\.url)
+            Button("Restore") { model.activeTab.restore(selected) }
+                .disabled(selected.isEmpty || !selected.allSatisfy(Location.inTrash))
+                .help("Move the selected items back to where they were")
             Button("Empty…") { model.emptyTrashPrompt = true }
         }
         .controlSize(.small)
@@ -627,10 +631,10 @@ struct DialogsModifier: ViewModifier {
                 Button("Empty Trash", role: .destructive) { model.activeTab.emptyTrash() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                // Other drives have their own trash, which is emptied too but isn't listed in the Trash.
+                // Other drives have their own trash, which is emptied too. Those of network drives aren't listed in the Trash.
                 let others = Volumes.shared.list.filter { !$0.isRoot }.map(\.name).joined(separator: ", ")
                 Text("All items in the Trash will be permanently deleted."
-                     + (others.isEmpty ? "" : " So will items trashed on other drives, which aren’t shown in the Trash: \(others)."))
+                     + (others.isEmpty ? "" : " That includes items trashed on other drives: \(others)."))
             }
             .alert("Oops! Something went wrong.",
                    isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {

@@ -278,6 +278,8 @@ enum TransferEngine {
             if item.rename {
                 do {
                     _ = try replacing(item.replaces, at: item.target, fm, &result) {
+                        // Restoring from the Trash: the folder it was in can be gone.
+                        if !names.isEmpty { try fm.createDirectory(at: item.target.deletingLastPathComponent(), withIntermediateDirectories: true) }
                         try fm.moveItem(at: item.src, to: item.target)
                         return item.target
                     }
@@ -796,6 +798,7 @@ final class FileOperation: Identifiable {
     let sources: [URL]
     let destination: URL
     let names: [URL: String]
+    let restores: Bool   // from the Trash
     let resolve: ClashResolver?
 
     private(set) var phase: Phase = .preparing
@@ -819,7 +822,8 @@ final class FileOperation: Identifiable {
     @ObservationIgnored private var lastTick = Date()
     @ObservationIgnored private(set) var activity: NSObjectProtocol?
 
-    init(sources: [URL], destination: URL, move: Bool, names: [URL: String] = [:], resolve: ClashResolver? = nil) {
+    init(sources: [URL], destination: URL, move: Bool, names: [URL: String] = [:], restores: Bool = false, resolve: ClashResolver? = nil) {
+        self.restores = restores
         self.resolve = resolve
         self.sources = sources
         self.destination = destination
@@ -842,7 +846,7 @@ final class FileOperation: Identifiable {
         sources.count == 1 ? "“\(sources[0].lastPathComponent)”" : "\(sources.count) items"
     }
 
-    private var whereTo: String { "“\(Location.displayName(destination))”" }
+    private var whereTo: String { restores ? "where \(sources.count == 1 ? "it was" : "they were")" : "“\(Location.displayName(destination))”" }
 
     var title: String {
         switch phase {

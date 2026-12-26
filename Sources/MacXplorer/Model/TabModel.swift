@@ -254,7 +254,7 @@ final class TabModel: Identifiable {
                 }
                 let result = Result { () throws -> [FileItem] in
                     switch loc {
-                    case .folder(let url): return try Loader.list(url, countChildren: false)
+                    case .folder(let url): return try loc.isTrash ? Loader.trash() : Loader.list(url, countChildren: false)
                     case .recent: return Loader.recent()
                     case .starred: return starred.compactMap { FileItem(url: URL(fileURLWithPath: $0), countChildren: count) }
                     case .otherLocations: return []
@@ -672,9 +672,9 @@ final class TabModel: Identifiable {
     /// `moved` is set for the undo and redo of a move: they register their own inverse right away, so this
     /// registers no undo step and hands them what was actually moved (names included) instead.
     /// `names` gives the items their names from before. `resolve` decides about names that are taken; undo and redo don't ask.
-    func transfer(_ urls: [URL], to dest: URL, move: Bool, names: [URL: String] = [:], resolve: @escaping ClashResolver = Clash.ask,
+    func transfer(_ urls: [URL], to dest: URL, move: Bool, names: [URL: String] = [:], restores: Bool = false, resolve: @escaping ClashResolver = Clash.ask,
                   moved: (@MainActor ([(URL, URL)]) -> Void)? = nil) {
-        let op = FileOperation(sources: urls, destination: dest, move: move, names: names, resolve: moved == nil ? resolve : nil)
+        let op = FileOperation(sources: urls, destination: dest, move: move, names: names, restores: restores, resolve: moved == nil ? resolve : nil)
         op.onFinish = { [weak self] op in
             // Not left to the tab: it may have been closed while the move ran, and bookmarks, stars and a pending
             // Cut must follow the items anyway.
@@ -695,7 +695,7 @@ final class TabModel: Identifiable {
         if !pairs.isEmpty {
             if op.move && registersUndo {
                 let step = MoveStep(op)
-                registerMoveUndo { step }
+                registerMoveUndo(op.restores ? "Restore" : "Move") { step }
                 window?.showToast(op.title, undo: true)
             } else if registersUndo {
                 registerTrashUndo("Copy", pairs.map(\.1), replaced: op.result.replaced, toast: op.title)
@@ -712,8 +712,8 @@ final class TabModel: Identifiable {
     /// It replays what this step really moved: an item gets its old name back, or "name (2)" if that was taken
     /// meanwhile, and then the redo must move that one, not the new item now holding the old name. `after` is the step
     /// being undone: an Undo or Redo pressed while it still runs waits for it before reading what it moved.
-    private func registerMoveUndo(after: Task<Void, Never>? = nil, _ moved: @escaping @MainActor () -> MoveStep) {
-        registerUndo("Move") { tab in
+    private func registerMoveUndo(_ name: String, after: Task<Void, Never>? = nil, _ moved: @escaping @MainActor () -> MoveStep) {
+        registerUndo(name) { tab in
             let done = DoneMove()   // filled in as the moves below finish
             done.task = Task {
                 await after?.value
@@ -744,7 +744,7 @@ final class TabModel: Identifiable {
                 if !(errors + end.errors).isEmpty { tab.window?.showError((errors + end.errors).joined(separator: "\n")) }
                 if !(folders.isEmpty && removed.isEmpty && first.isEmpty && end.done.isEmpty) { tab.window?.reloadAllTabs() }
             }
-            tab.registerMoveUndo(after: done.task) { done.step }
+            tab.registerMoveUndo(name, after: done.task) { done.step }
         }
     }
 
@@ -771,7 +771,7 @@ final class TabModel: Identifiable {
     @discardableResult
     func trash(_ urls: [URL], restoring replaced: [(URL, URL)] = [], toast: Bool = true, name: String = "Move to Trash", fm: FileManager = .default) -> Task<Void, Never>? {
         guard !urls.isEmpty || !replaced.isEmpty else { return nil }
-        if location.isTrash && !urls.isEmpty && urls.allSatisfy({ $0.deletingLastPathComponent().path == Location.trashURL.path }) {
+        if location.isTrash && !urls.isEmpty && urls.allSatisfy(Location.inTrash) {
             window?.confirmDeletePermanently(urls)
             return nil
         }
@@ -820,6 +820,44 @@ final class TabModel: Identifiable {
             window?.reloadAllTabs()
         }
         return trashed.task
+    }
+
+    /// Moves items in the Trash back to where they came from, making their folder again if it is gone. Those whose place
+    /// macOS didn't note stay in the Trash, and the user is told. Returns the work up to the start of the moves.
+    @discardableResult
+    func restore(_ urls: [URL], resolve: @escaping ClashResolver = Clash.ask) -> Task<Void, Never> {
+        Task {
+            typealias Move = (dest: URL, names: [URL: String])
+            func plan(settled: Bool) async -> [Move] {
+                await inBackground {
+                    // One move for each drive's Trash, to the innermost folder that is there and holds all the places.
+                    Dictionary(grouping: urls) { $0.deletingLastPathComponent() }.compactMap { trash, items in
+                        let noted = TrashPlaces.read(trash, settled: settled)
+                        let places = items.compactMap { u in noted[u.lastPathComponent].map { (u, $0) } }
+                        guard var dest = places.first?.1.deletingLastPathComponent() else { return nil }
+                        while dest.path != "/" && !(TrashPlaces.isFolder(dest) && places.allSatisfy { FileNaming.isAncestor(dest.path, of: $0.1.path) }) {
+                            dest = dest.deletingLastPathComponent()
+                        }
+                        return (dest, Dictionary(places.map { ($0.0, $0.1.path(in: dest)) }, uniquingKeysWith: { a, _ in a }))
+                    }
+                }
+            }
+            func unknown(_ moves: [Move]) -> [URL] { urls.filter { u in !moves.contains { $0.names[u] != nil } } }
+            var moves = await plan(settled: false)
+            if !unknown(moves).isEmpty {   // the notes may not have been written yet
+                try? await Task.sleep(for: .seconds(3))
+                moves = await plan(settled: true)
+            }
+            for m in moves {
+                transfer(urls.filter { m.names[$0] != nil }, to: m.dest, move: true, names: m.names, restores: true, resolve: resolve)
+            }
+            let left = unknown(moves)
+            if !left.isEmpty {
+                window?.showError((left.count == 1 ? "macOS has no record of where “\(left[0].lastPathComponent)” was, so it’s still in the Trash."
+                                                   : "macOS has no record of where \(left.count) of the items were, so they’re still in the Trash.")
+                                  + " To get \(left.count == 1 ? "it" : "them") back, use Cut, then Paste in the folder you want.")
+            }
+        }
     }
 
     func deletePermanently(_ urls: [URL]) {

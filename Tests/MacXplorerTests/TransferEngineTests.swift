@@ -1276,6 +1276,109 @@ import Testing
         #expect(model.errorMessage == nil)
     }
 
+    // MARK: Restore. On a disk image, whose Trash goes with it.
+
+    /// Items from several folders, one gone since, go back under their old names in one step that Undo and Redo repeat.
+    /// Right after they were trashed too, when macOS hasn't noted yet where they were.
+    @MainActor @Test(arguments: ["APFS", "ExFAT"]) func restorePutsItemsBack(_ format: String) async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = root.appendingPathComponent("drive")
+        try await Task.detached { _ = try attachDrive(format: format) }.value
+        defer { detach(mount) }
+        // Two with one name, so one gets another in the Trash. "é:/" has what Finder shows as a slash.
+        let files = ["a/gone/one.txt", "a/one.txt", "é:x/ü:.txt", "top.txt"]
+        for f in files { try write(f, mount.appendingPathComponent(f)) }
+        _ = NSApplication.shared
+        let window = NSWindow()
+        let model = WindowModel(location: .folder(mount))
+        model.attach(window)
+        defer { model.teardown() }
+        let um = try #require(window.undoManager), tab = model.activeTab
+        await tab.trash(files.map { mount.appendingPathComponent($0) })?.value
+        try fm.removeItem(at: mount.appendingPathComponent("a/gone"))
+        let trashed = Loader.trashed(on: [mount]).filter { !$0.isHidden }.map(\.url)
+        #expect(trashed.count == 4 && trashed.allSatisfy(Location.inTrash))
+
+        func back() -> Bool { files.allSatisfy { text(mount.appendingPathComponent($0)) == $0 } }
+        await tab.restore(trashed, resolve: Answers { _ in .stop }.resolve).value
+        try await waitFor("the restore") { back() && um.undoActionName == "Restore" }
+        um.undo()
+        try await waitFor("the undo") { trashed.allSatisfy { fm.fileExists(atPath: $0.path) } }
+        #expect(!files.contains { fm.fileExists(atPath: mount.appendingPathComponent($0).path) })
+        try await waitFor("Redo") { um.canRedo }
+        um.redo()
+        try await waitFor("the redo") { back() }
+        #expect(model.errorMessage == nil)
+    }
+
+    /// A name that is taken again brings up the usual question. An item macOS has no note about stays, and the user is told.
+    @MainActor @Test func restoreAsksAboutTakenNamesAndKeepsUnknownItems() async throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = root.appendingPathComponent("drive")
+        try await Task.detached { _ = try attachDrive() }.value
+        defer { detach(mount) }
+        let f = mount.appendingPathComponent("a/x.txt"), trash = mount.appendingPathComponent(Location.trashOnDrive)
+        try write("old", f)
+        _ = NSApplication.shared
+        let model = WindowModel(location: .folder(mount))
+        defer { model.teardown() }
+        await model.activeTab.trash([f])?.value
+        try write("new", f)
+        let stray = trash.appendingPathComponent("stray.txt")
+        try write("stray", stray)
+        let answers = Answers { _ in .keepBoth }
+        await model.activeTab.restore([trash.appendingPathComponent("x.txt"), stray], resolve: answers.resolve).value
+        try await waitFor("the restore") { text(mount.appendingPathComponent("a/x (2).txt")) == "old" }
+        #expect(text(f) == "new" && answers.asked.map(\.existing.lastPathComponent) == ["x.txt"])
+        #expect(text(stray) == "stray" && model.errorMessage?.contains("stray.txt") == true)
+    }
+
+    /// The notes on a drive from someone else can't lead out of it, and a damaged file is no notes at all.
+    @Test func trashNotesAreNotTrusted() throws {
+        defer { try? fm.removeItem(at: root) }
+        let mount = try attachDrive()
+        defer { detach(mount) }
+        let dir = mount.appendingPathComponent("abcd"), f = dir.appendingPathComponent("x.txt")
+        try write("x", f)
+        try fm.trashItem(at: f, resultingItemURL: nil)
+        let trash = mount.appendingPathComponent(Location.trashOnDrive), store = trash.appendingPathComponent(".DS_Store")
+        for _ in 0..<250 where TrashPlaces.read(trash, settled: true).isEmpty { usleep(20_000) }
+        #expect(TrashPlaces.read(trash, settled: true)["x.txt"]?.path.hasSuffix("/drive/abcd/x.txt") == true)
+        let good = try Data(contentsOf: store)
+
+        try fm.removeItem(at: dir)
+        try fm.createSymbolicLink(at: dir, withDestinationURL: dest)   // now on the Mac's own disk
+        #expect(TrashPlaces.read(trash, settled: true).isEmpty)
+        try fm.removeItem(at: dir)
+        func utf16(_ s: String) -> Data { s.data(using: .utf16BigEndian)! }
+        var bad = good
+        while let r = bad.range(of: utf16("abcd")) { bad.replaceSubrange(r, with: utf16("../.")) }
+        try bad.write(to: store)
+        #expect(TrashPlaces.read(trash, settled: true).isEmpty)
+        for n in stride(from: 0, to: good.count, by: 97) {   // cut short, or a wrong number somewhere
+            try good.prefix(n).write(to: store)
+            _ = TrashPlaces.read(trash, settled: true)
+            var broken = good
+            broken[n] = 0xff
+            try broken.write(to: store)
+            _ = TrashPlaces.read(trash, settled: true)
+        }
+    }
+
+    /// The home folder's Trash, where macOS notes places from the top of the disk. Only on GitHub: elsewhere it is yours.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != nil)) func notesInTheHomeTrash() throws {
+        defer { try? fm.removeItem(at: root) }
+        let f = src.appendingPathComponent("home-\(UUID().uuidString).txt")
+        try write("x", f)
+        var out: NSURL?
+        try fm.trashItem(at: f, resultingItemURL: &out)
+        let there = try #require(out as URL?)
+        defer { try? fm.removeItem(at: there) }
+        for _ in 0..<250 where TrashPlaces.read(Location.trashURL, settled: true)[there.lastPathComponent] == nil { usleep(20_000) }
+        let place = try #require(TrashPlaces.read(Location.trashURL, settled: true)[there.lastPathComponent])
+        #expect(["", "/private"].contains { $0 + f.path == place.path })
+    }
+
     @Test func ancestorNeedsWholeFolderName() {
         #expect(FileNaming.isAncestor("/a/b", of: "/a/b/c"))
         #expect(!FileNaming.isAncestor("/a/b", of: "/a/bc"))
